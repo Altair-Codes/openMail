@@ -113,6 +113,15 @@ pub struct MessageListQuery {
     pub offset: usize,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkAllReadInput {
+    pub account_id: Option<String>,
+    pub folder_role: String,
+    pub category: String,
+    pub flagged_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PagedMessages {

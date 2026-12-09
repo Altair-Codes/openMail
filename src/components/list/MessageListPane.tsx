@@ -2,6 +2,7 @@ import { useMemo, useRef } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Bell,
+  CheckCheck,
   Filter,
   Paperclip,
   ShoppingBag,
@@ -82,6 +83,7 @@ export function MessageListPane({ width }: MessageListPaneProps) {
   const {
     settings,
     accounts,
+    folders,
     selectedAccountId,
     selectedFolderRole,
     selectedCategory,
@@ -94,10 +96,12 @@ export function MessageListPane({ width }: MessageListPaneProps) {
     searchKeyword,
     selectedMessageId,
     loadingList,
+    markingAllRead,
     hasMore,
     setCategory,
     setUnreadOnly,
     selectMessage,
+    markAllRead,
     loadMoreMessages,
     reorderCategories,
   } = useMailStore();
@@ -154,6 +158,35 @@ export function MessageListPane({ width }: MessageListPaneProps) {
 
   const totalCountAllCategories = Object.values(categoryCounts).reduce((a, b) => a + b, 0);
 
+  const hasUnreadInCurrentScope = useMemo(() => {
+    if (searchResults !== null) return false;
+    if (unreadOnly) return totalMessages > 0;
+    if (messages.some((m) => m.isUnread)) return true;
+    if (!hasMore) return false;
+    if (!flaggedOnly && selectedCategory === 'all') {
+      const matchingFolders = folders.filter(
+        (f) =>
+          (!selectedAccountId || f.accountId === selectedAccountId) &&
+          f.role === selectedFolderRole,
+      );
+      if (matchingFolders.length > 0) {
+        return matchingFolders.some((f) => f.unreadCount > 0);
+      }
+    }
+    return totalMessages > 0;
+  }, [
+    searchResults,
+    unreadOnly,
+    totalMessages,
+    messages,
+    hasMore,
+    flaggedOnly,
+    selectedCategory,
+    folders,
+    selectedAccountId,
+    selectedFolderRole,
+  ]);
+
   return (
     <section
       style={{ width }}
@@ -172,18 +205,32 @@ export function MessageListPane({ width }: MessageListPaneProps) {
                 : `共 ${totalMessages} 封邮件`}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void setUnreadOnly(!unreadOnly)}
-            className={`flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer ${
-              unreadOnly
-                ? 'bg-[#007aff]/12 border-[#007aff]/35 text-[#007aff] dark:text-sky-300'
-                : 'border-black/10 dark:border-white/12 text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/8'
-            }`}
-          >
-            <Filter className="w-3 h-3" />
-            <span>未读</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {searchResults === null && (
+              <button
+                type="button"
+                disabled={!hasUnreadInCurrentScope || markingAllRead}
+                onClick={() => void markAllRead()}
+                title="将当前视图内全部未读邮件标为已读"
+                className="flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border border-black/10 dark:border-white/12 text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/8 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent"
+              >
+                <CheckCheck className="w-3 h-3" />
+                <span>全部已读</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void setUnreadOnly(!unreadOnly)}
+              className={`flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer ${
+                unreadOnly
+                  ? 'bg-[#007aff]/12 border-[#007aff]/35 text-[#007aff] dark:text-sky-300'
+                  : 'border-black/10 dark:border-white/12 text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/8'
+              }`}
+            >
+              <Filter className="w-3 h-3" />
+              <span>未读</span>
+            </button>
+          </div>
         </div>
 
         {/* macOS Sequoia Mail Capsule Categories (4 category pills support horizontal drag-to-reorder) */}

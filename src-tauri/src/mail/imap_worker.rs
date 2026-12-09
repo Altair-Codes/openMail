@@ -491,6 +491,40 @@ impl SyncManager {
         Ok(())
     }
 
+    pub async fn sync_bulk_seen_to_remote(
+        &self,
+        account: &AccountSummary,
+        folder_role: &str,
+        uids: &[i64],
+    ) -> AppResult<()> {
+        let chunks = format_imap_uid_chunks(uids, 200);
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let remote_name = self
+            .db
+            .get_folder_remote_name(&account.id, folder_role)?
+            .unwrap_or_else(|| "INBOX".to_string());
+        let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        session
+            .select(&remote_name)
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+
+        for seq_set in chunks {
+            let s = session
+                .uid_store(seq_set, "+FLAGS.SILENT (\\Seen)")
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+            let _: Vec<_> = s
+                .try_collect()
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+        }
+        let _ = session.logout().await;
+        Ok(())
+    }
+
     pub async fn move_remote_message(
         &self,
         account: &AccountSummary,
@@ -771,4 +805,43 @@ pub async fn sync_single_folder(
     }
 
     Ok(added)
+}
+
+/// 将 UID 列表过滤排序去重后按批次拆分为压缩的 IMAP UID 序列（例如 `1:3,5,7:8`）。
+pub fn format_imap_uid_chunks(uids: &[i64], chunk_size: usize) -> Vec<String> {
+    let mut valid: Vec<i64> = uids.iter().copied().filter(|&u| u > 0).collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    valid.sort_unstable();
+    valid.dedup();
+
+    let step = chunk_size.max(1);
+    valid
+        .chunks(step)
+        .map(|chunk| {
+            let mut parts: Vec<String> = Vec::new();
+            let mut start = chunk[0];
+            let mut prev = chunk[0];
+            for &u in &chunk[1..] {
+                if u == prev + 1 {
+                    prev = u;
+                } else {
+                    parts.push(if start == prev {
+                        start.to_string()
+                    } else {
+                        format!("{start}:{prev}")
+                    });
+                    start = u;
+                    prev = u;
+                }
+            }
+            parts.push(if start == prev {
+                start.to_string()
+            } else {
+                format!("{start}:{prev}")
+            });
+            parts.join(",")
+        })
+        .collect()
 }

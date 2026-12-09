@@ -141,6 +141,7 @@ pub fn run() {
             commands::messages_search,
             commands::message_get_detail,
             commands::message_update_flags,
+            commands::messages_mark_all_read,
             commands::message_move,
             commands::attachment_download,
             commands::outbox_enqueue,

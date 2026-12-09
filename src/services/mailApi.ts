@@ -8,6 +8,7 @@ import type {
   FolderRole,
   FolderSummary,
   HealthReport,
+  MarkAllReadInput,
   MessageCategory,
   MessageDetail,
   MessageListQuery,
@@ -446,6 +447,31 @@ export const mailApi = {
       return;
     }
     return invoke<void>('message_update_flags', { id, unread, flagged });
+  },
+
+  async messagesMarkAllRead(
+    input: MarkAllReadInput,
+    demoMode: boolean,
+  ): Promise<number> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      let count = 0;
+      for (const m of sb.messages) {
+        if (input.accountId && m.accountId !== input.accountId) continue;
+        if (m.folderRole !== input.folderRole) continue;
+        if (input.category !== 'all' && m.category !== input.category) continue;
+        if (input.flaggedOnly && !m.isFlagged) continue;
+        if (m.isUnread) {
+          m.isUnread = false;
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        sb.recalcUnread();
+      }
+      return count;
+    }
+    return invoke<number>('messages_mark_all_read', { input });
   },
 
   async messageMove(

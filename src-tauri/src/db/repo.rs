@@ -7,8 +7,8 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AccountSummary, AppSettings, AttachmentMeta, ComposeAttachmentInput, EmailParticipant,
-    FolderSummary, MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages,
-    SendEmailInput, WindowBoundsState,
+    FolderSummary, MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary, OutboxItem,
+    PagedMessages, SendEmailInput, WindowBoundsState,
 };
 use crate::security::file_crypto::FileCrypto;
 
@@ -745,6 +745,71 @@ impl Database {
             .optional()?
             .ok_or_else(|| AppError::NotFound(format!("未找到邮件 {id}")))?;
         Ok(info)
+    }
+
+    pub fn mark_all_read(&self, input: &MarkAllReadInput) -> AppResult<Vec<(String, String, i64)>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let account_filter = input.account_id.as_deref().filter(|s| !s.is_empty());
+        let category_filter: Option<&str> =
+            if input.category == "all" || input.category.is_empty() {
+                None
+            } else {
+                Some(input.category.as_str())
+            };
+        let flagged_int: i64 = if input.flagged_only { 1 } else { 0 };
+
+        let affected = {
+            let mut stmt = tx.prepare(
+                "
+                SELECT account_id, folder_role, uid
+                FROM messages
+                WHERE (?1 IS NULL OR account_id = ?1)
+                  AND folder_role = ?2
+                  AND (?3 IS NULL OR category = ?3)
+                  AND (?4 = 0 OR is_flagged = 1)
+                  AND is_unread = 1
+                ",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    account_filter,
+                    input.folder_role,
+                    category_filter,
+                    flagged_int
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            )?;
+            let mut list = Vec::new();
+            for item in rows {
+                list.push(item?);
+            }
+            list
+        };
+
+        if !affected.is_empty() {
+            tx.execute(
+                "
+                UPDATE messages
+                SET is_unread = 0
+                WHERE (?1 IS NULL OR account_id = ?1)
+                  AND folder_role = ?2
+                  AND (?3 IS NULL OR category = ?3)
+                  AND (?4 = 0 OR is_flagged = 1)
+                  AND is_unread = 1
+                ",
+                params![
+                    account_filter,
+                    input.folder_role,
+                    category_filter,
+                    flagged_int
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(affected)
     }
 
     pub fn move_message(

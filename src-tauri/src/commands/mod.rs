@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
+use tracing::warn;
 
 use crate::auth::oauth_gmail::run_gmail_loopback_pkce;
 use crate::db::repo::NewAccountRecord;
@@ -13,7 +15,8 @@ use crate::mail::imap_worker::SyncManager;
 use crate::mail::smtp_router::OutboxRouter;
 use crate::models::{
     AccountSummary, AppPasswordAccountInput, AppSettings, FolderSummary, HealthReport,
-    MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages, SendEmailInput,
+    MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages,
+    SendEmailInput,
 };
 use crate::platform::window::open_compose_window;
 use crate::security::file_crypto::FileCrypto;
@@ -288,6 +291,38 @@ pub async fn message_update_flags(
         });
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn messages_mark_all_read(
+    state: State<'_, AppState>,
+    input: MarkAllReadInput,
+) -> AppResult<usize> {
+    let affected = state.db.mark_all_read(&input)?;
+    let count = affected.len();
+    if count > 0 {
+        let mut grouped: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+        for (account_id, folder_role, uid) in affected {
+            grouped
+                .entry((account_id, folder_role))
+                .or_default()
+                .push(uid);
+        }
+        for ((account_id, folder_role), uids) in grouped {
+            if let Ok(account) = state.db.get_account(&account_id) {
+                let sync = state.sync_manager.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = sync
+                        .sync_bulk_seen_to_remote(&account, &folder_role, &uids)
+                        .await
+                    {
+                        warn!("批量同步远端已读状态失败 ({account_id}/{folder_role}): {err}");
+                    }
+                });
+            }
+        }
+    }
+    Ok(count)
 }
 
 #[tauri::command]

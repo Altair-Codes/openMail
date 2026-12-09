@@ -7,9 +7,9 @@ use crate::db::repo::NewAccountRecord;
 use crate::db::search::search_messages_fts;
 use crate::db::Database;
 use crate::mail::imap_client::{discover_and_store_folders, open_imap_session};
-use crate::mail::imap_worker::{sync_single_folder, SyncManager};
+use crate::mail::imap_worker::{format_imap_uid_chunks, sync_single_folder, SyncManager};
 use crate::mail::smtp_router::OutboxRouter;
-use crate::models::SendEmailInput;
+use crate::models::{MarkAllReadInput, SendEmailInput};
 use crate::privacy::img_proxy::fetch_remote_image_stripped;
 use crate::security::file_crypto::FileCrypto;
 use crate::security::vault::{AccountSecret, MemoryVault, VaultStore};
@@ -825,6 +825,119 @@ async fn offline_account_triggers_heartbeat_and_recovers_online_automatically() 
 
     sync_mgr.stop_worker("acc-hb-test");
     srv.abort();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn format_imap_uid_chunks_compresses_ranges_and_splits_batches() {
+    assert!(format_imap_uid_chunks(&[0, -5], 200).is_empty());
+    let chunks = format_imap_uid_chunks(&[10, 1, 2, 3, 2, 5, 7, 8, 0, -1], 4);
+    assert_eq!(chunks, vec!["1:3,5", "7:8,10"]);
+}
+
+#[test]
+fn mark_all_read_respects_scope_and_is_idempotent() {
+    let dir = temp_test_dir("mark-all-read");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+
+    for (acc_id, email) in [("acc-a", "a@example.com"), ("acc-b", "b@example.com")] {
+        db.insert_or_update_account(&NewAccountRecord {
+            id: acc_id.to_string(),
+            display_name: acc_id.to_string(),
+            email: email.to_string(),
+            provider: "custom".to_string(),
+            auth_type: "app_password".to_string(),
+            credential_key: format!("openmail:{acc_id}"),
+            imap_host: "imap.example.com".to_string(),
+            imap_port: 993,
+            smtp_host: "smtp.example.com".to_string(),
+            smtp_port: 465,
+            proxy_url: None,
+            auto_append_sent: false,
+            signature: String::new(),
+            color_hex: "#007aff".to_string(),
+        })
+        .unwrap();
+    }
+
+    {
+        let conn = db.lock().unwrap();
+        let rows = [
+            ("m-a-in-pri-1", "acc-a", "inbox", 101i64, "primary", 1i64, 0i64),
+            ("m-a-in-pro-1", "acc-a", "inbox", 102, "promotions", 1, 0),
+            ("m-a-in-pro-flag", "acc-a", "inbox", 103, "promotions", 1, 1),
+            ("m-a-arch-pri", "acc-a", "archive", 201, "primary", 1, 0),
+            ("m-b-in-pri", "acc-b", "inbox", 301, "primary", 1, 0),
+        ];
+        for (id, acc, role, uid, cat, unread, flagged) in rows {
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_role, uid, category, sender_name, sender_email, recipients_json, subject, snippet, body_text, received_at, is_unread, is_flagged, has_attachments)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Sender', 'sender@example.com', '[]', ?1, '', '', 1700000000, ?6, ?7, 0)",
+                rusqlite::params![id, acc, role, uid, cat, unread, flagged],
+            )
+            .unwrap();
+        }
+    }
+
+    // 1. 仅标记 acc-a + inbox + primary
+    let step1 = db
+        .mark_all_read(&MarkAllReadInput {
+            account_id: Some("acc-a".to_string()),
+            folder_role: "inbox".to_string(),
+            category: "primary".to_string(),
+            flagged_only: false,
+        })
+        .unwrap();
+    assert_eq!(step1, vec![("acc-a".to_string(), "inbox".to_string(), 101)]);
+
+    // 2. 重复执行相同作用域应幂等返回空
+    let step1_repeat = db
+        .mark_all_read(&MarkAllReadInput {
+            account_id: Some("acc-a".to_string()),
+            folder_role: "inbox".to_string(),
+            category: "primary".to_string(),
+            flagged_only: false,
+        })
+        .unwrap();
+    assert!(step1_repeat.is_empty());
+
+    // 3. 仅标记星标未读邮件
+    let step2 = db
+        .mark_all_read(&MarkAllReadInput {
+            account_id: Some("acc-a".to_string()),
+            folder_role: "inbox".to_string(),
+            category: "all".to_string(),
+            flagged_only: true,
+        })
+        .unwrap();
+    assert_eq!(step2, vec![("acc-a".to_string(), "inbox".to_string(), 103)]);
+
+    // 4. 全局（account_id = None）标记 inbox + all，保留 archive 未读不受影响
+    let step3 = db
+        .mark_all_read(&MarkAllReadInput {
+            account_id: None,
+            folder_role: "inbox".to_string(),
+            category: "all".to_string(),
+            flagged_only: false,
+        })
+        .unwrap();
+    assert_eq!(step3.len(), 2);
+
+    let archive_unread: i64 = {
+        let conn = db.lock().unwrap();
+        conn.query_row(
+            "SELECT is_unread FROM messages WHERE id = 'm-a-arch-pri'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(archive_unread, 1);
+
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

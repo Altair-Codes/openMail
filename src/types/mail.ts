@@ -109,6 +109,13 @@ export interface MessageListQuery {
   offset: number;
 }
 
+export interface MarkAllReadInput {
+  accountId: string | null;
+  folderRole: FolderRole;
+  category: CategoryFilter;
+  flaggedOnly: boolean;
+}
+
 export interface PagedMessages {
   items: MessageSummary[];
   total: number;

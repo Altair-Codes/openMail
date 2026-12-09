@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import App from '../App';
 import { ComposeWindow } from '../components/compose/ComposeWindow';
+import { MessageListPane } from '../components/list/MessageListPane';
 import { AccountWizardModal } from '../components/modals/AccountWizardModal';
 import { AccountSidebar } from '../components/sidebar/AccountSidebar';
 import { mailApi } from '../services/mailApi';
@@ -266,5 +267,25 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
 
     expect(screen.getByText('离线')).toBeInTheDocument();
     expect(screen.getByText('在线 1/2 · 1 离线(心跳)')).toBeInTheDocument();
+  });
+
+  it('marks all unread messages in current scope as read via MessageListPane button', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    expect(useMailStore.getState().messages.some((m) => m.isUnread)).toBe(true);
+
+    render(<MessageListPane width={376} />);
+
+    const markAllBtn = screen.getByRole('button', { name: '全部已读' });
+    expect(markAllBtn).toBeEnabled();
+
+    fireEvent.click(markAllBtn);
+
+    await waitFor(() => {
+      expect(useMailStore.getState().messages.every((m) => !m.isUnread)).toBe(true);
+      expect(markAllBtn).toBeDisabled();
+    });
+    expect(useMailStore.getState().toast).toMatch(/已将 \d+ 封邮件标为已读/);
   });
 });

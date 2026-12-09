@@ -34,6 +34,7 @@ interface MailState {
   detailLoading: boolean;
   loadingList: boolean;
   syncing: boolean;
+  markingAllRead: boolean;
   allowRemoteImagesByMsgId: Record<string, boolean>;
   toast: string | null;
 
@@ -48,6 +49,7 @@ interface MailState {
   setUnreadOnly: (unreadOnly: boolean) => Promise<void>;
   selectMessage: (id: string) => Promise<void>;
   toggleMessageUnread: (id: string, nextUnread?: boolean) => Promise<void>;
+  markAllRead: () => Promise<void>;
   toggleMessageFlagged: (id: string) => Promise<void>;
   moveMessage: (id: string, targetFolder: FolderRole) => Promise<void>;
   loadMoreMessages: () => Promise<void>;
@@ -107,6 +109,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   detailLoading: false,
   loadingList: false,
   syncing: false,
+  markingAllRead: false,
   allowRemoteImagesByMsgId: {},
   toast: null,
 
@@ -289,6 +292,54 @@ export const useMailStore = create<MailState>((set, get) => ({
           ? { ...s.selectedMessageDetail, isUnread: targetUnread }
           : null,
       }));
+    }
+  },
+
+  markAllRead: async () => {
+    if (get().markingAllRead) return;
+    const {
+      settings,
+      selectedAccountId,
+      selectedFolderRole,
+      selectedCategory,
+      flaggedOnly,
+    } = get();
+    set({ markingAllRead: true });
+    try {
+      const count = await mailApi.messagesMarkAllRead(
+        {
+          accountId: selectedAccountId,
+          folderRole: selectedFolderRole,
+          category: selectedCategory,
+          flaggedOnly,
+        },
+        settings.demoMode,
+      );
+      if (count === 0) {
+        get().showToast('当前视图没有未读邮件');
+        return;
+      }
+
+      const detail = get().selectedMessageDetail;
+      if (
+        detail &&
+        detail.isUnread &&
+        (!selectedAccountId || detail.accountId === selectedAccountId) &&
+        detail.folderRole === selectedFolderRole &&
+        (selectedCategory === 'all' || detail.category === selectedCategory) &&
+        (!flaggedOnly || detail.isFlagged)
+      ) {
+        set({
+          selectedMessageDetail: { ...detail, isUnread: false },
+        });
+      }
+
+      await get().refreshData();
+      get().showToast(`已将 ${count} 封邮件标为已读`);
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      set({ markingAllRead: false });
     }
   },
 

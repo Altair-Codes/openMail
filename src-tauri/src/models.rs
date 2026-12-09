@@ -187,8 +187,43 @@ pub struct OutboxItem {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WindowBoundsState {
+    pub width: f64,
+    pub height: f64,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub is_maximized: bool,
+    pub compose_width: f64,
+    pub compose_height: f64,
+}
+
+impl Default for WindowBoundsState {
+    fn default() -> Self {
+        Self {
+            width: 1240.0,
+            height: 800.0,
+            x: None,
+            y: None,
+            is_maximized: false,
+            compose_width: 840.0,
+            compose_height: 660.0,
+        }
+    }
+}
+
+pub fn default_category_order() -> Vec<String> {
+    vec![
+        "primary".to_string(),
+        "transactions".to_string(),
+        "updates".to_string(),
+        "promotions".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub theme: String,
     pub sidebar_width: i32,
@@ -198,19 +233,21 @@ pub struct AppSettings {
     pub demo_mode: bool,
     pub gmail_client_id_configured: bool,
     pub gmail_client_id_preview: Option<String>,
+    pub category_order: Vec<String>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: "system".to_string(),
-            sidebar_width: 244,
-            list_width: 356,
+            sidebar_width: 268,
+            list_width: 376,
             minimize_to_tray_on_close: true,
             preview_win11_controls: false,
             demo_mode: false,
             gmail_client_id_configured: false,
             gmail_client_id_preview: None,
+            category_order: default_category_order(),
         }
     }
 }

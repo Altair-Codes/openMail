@@ -12,6 +12,7 @@ import type { AccountSummary } from './types/mail';
 export default function App() {
   const {
     settings,
+    accounts,
     messages,
     searchResults,
     selectedMessageId,
@@ -20,6 +21,7 @@ export default function App() {
     selectMessage,
     setPaneWidths,
     syncNow,
+    setDemoMode,
   } = useMailStore();
 
   const [dragSidebarWidth, setDragSidebarWidth] = useState<number | null>(null);
@@ -121,63 +123,75 @@ export default function App() {
 
   const effectiveSidebarWidth = dragSidebarWidth ?? settings.sidebarWidth;
   const effectiveListWidth = dragListWidth ?? settings.listWidth;
+  const hasAccounts = accounts.length > 0;
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-transparent text-zinc-900 dark:text-zinc-100 rounded-none">
-      <TitleBar
-        onOpenSettings={() => {
-          setSettingsTargetAcc(null);
+    <div className="h-screen w-screen flex overflow-hidden bg-transparent text-zinc-900 dark:text-zinc-100 rounded-none">
+      {/* Full-height Frosted Sidebar (macOS traffic lights sit cleanly at top-left) */}
+      <AccountSidebar
+        width={effectiveSidebarWidth}
+        onOpenAddAccount={() => setWizardOpen(true)}
+        onSelectAccountSettings={(acc) => {
+          setSettingsTargetAcc(acc);
           setSettingsOpen(true);
         }}
-        onOpenAddAccount={() => setWizardOpen(true)}
       />
 
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        <AccountSidebar
-          width={effectiveSidebarWidth}
-          onOpenAddAccount={() => setWizardOpen(true)}
-          onSelectAccountSettings={(acc) => {
-            setSettingsTargetAcc(acc);
+      {/* Splitter 1 */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整侧边栏宽度"
+        onPointerDown={(e) => {
+          draggingRef.current = {
+            type: 'sidebar',
+            startX: e.clientX,
+            startWidth: effectiveSidebarWidth,
+          };
+        }}
+        className="w-1 shrink-0 cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors z-10 bg-transparent"
+      />
+
+      {/* Right Workspace (Toolbar + Content) */}
+      <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white dark:bg-zinc-950">
+        <TitleBar
+          onOpenSettings={() => {
+            setSettingsTargetAcc(null);
             setSettingsOpen(true);
           }}
-        />
-
-        {/* Splitter 1 */}
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整侧边栏宽度"
-          onPointerDown={(e) => {
-            draggingRef.current = {
-              type: 'sidebar',
-              startX: e.clientX,
-              startWidth: effectiveSidebarWidth,
-            };
-          }}
-          className="w-1 shrink-0 cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors z-10 bg-transparent"
-        />
-
-        <MessageListPane width={effectiveListWidth} />
-
-        {/* Splitter 2 */}
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整邮件列表宽度"
-          onPointerDown={(e) => {
-            draggingRef.current = {
-              type: 'list',
-              startX: e.clientX,
-              startWidth: effectiveListWidth,
-            };
-          }}
-          className="w-1 shrink-0 cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors z-10 bg-transparent"
-        />
-
-        <MessageReaderPane
           onOpenAddAccount={() => setWizardOpen(true)}
-          onEnableDemo={() => void useMailStore.getState().setDemoMode(true)}
         />
+
+        {!hasAccounts ? (
+          <MessageReaderPane
+            onOpenAddAccount={() => setWizardOpen(true)}
+            onEnableDemo={() => void setDemoMode(true)}
+          />
+        ) : (
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            <MessageListPane width={effectiveListWidth} />
+
+            {/* Splitter 2 */}
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整邮件列表宽度"
+              onPointerDown={(e) => {
+                draggingRef.current = {
+                  type: 'list',
+                  startX: e.clientX,
+                  startWidth: effectiveListWidth,
+                };
+              }}
+              className="w-1 shrink-0 cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors z-10 bg-transparent"
+            />
+
+            <MessageReaderPane
+              onOpenAddAccount={() => setWizardOpen(true)}
+              onEnableDemo={() => void setDemoMode(true)}
+            />
+          </div>
+        )}
       </div>
 
       {toast && (

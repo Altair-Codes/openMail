@@ -76,12 +76,16 @@ export function prepareMailHtmlForIframe(options: {
   let blockedTrackerCount = 0;
   let hasRemoteContent = false;
 
-  // Strip external CSS url() references to prevent silent IP leakage
+  // Strip external CSS url() references to prevent silent IP leakage; normalize dark mode contrast
   doc.querySelectorAll('[style]').forEach((el) => {
-    const style = el.getAttribute('style');
-    if (style && /https?:\/\//i.test(style)) {
-      el.setAttribute('style', stripRemoteCssUrls(style));
+    let style = el.getAttribute('style') ?? '';
+    if (/https?:\/\//i.test(style)) {
+      style = stripRemoteCssUrls(style);
     }
+    if (darkMode && !/background/i.test(style) && /(^|;)\s*color\s*:/i.test(style)) {
+      style = style.replace(/(^|;)\s*color\s*:[^;]+;?/gi, '$1');
+    }
+    el.setAttribute('style', style);
   });
   doc.querySelectorAll('style').forEach((styleTag) => {
     if (styleTag.textContent && /https?:\/\//i.test(styleTag.textContent)) {
@@ -143,13 +147,14 @@ export function prepareMailHtmlForIframe(options: {
     "default-src 'none'; style-src 'unsafe-inline'; img-src data: cid: mail-img: http://mail-img.localhost;";
 
   const themeCss = darkMode
-    ? `body { background: transparent; color: #e5e7eb; } a { color: #60a5fa; } blockquote { color: #9ca3af; } table td, table th { border-color: #374151 !important; }`
-    : `body { background: transparent; color: #1f2937; } a { color: #2563eb; }`;
+    ? `html, body { background: #09090b; color: #e4e4e7; } a { color: #60a5fa; } blockquote { color: #a1a1aa; border-color: #3f3f46 !important; } code { background: rgba(255,255,255,0.08); padding: 1px 4px; border-radius: 4px; } table td, table th { border-color: #3f3f46 !important; background: rgba(255,255,255,0.03) !important; color: #e4e4e7 !important; }`
+    : `html, body { background: transparent; color: #1f2937; } a { color: #2563eb; }`;
 
   const srcDoc = `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
+<meta name="color-scheme" content="${darkMode ? 'dark' : 'light'}" />
 <meta http-equiv="Content-Security-Policy" content="${csp}" />
 <style>
   html, body {

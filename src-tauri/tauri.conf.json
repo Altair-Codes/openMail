@@ -20,7 +20,9 @@
         "minWidth": 900,
         "minHeight": 600,
         "transparent": true,
-        "visible": true,
+        "hiddenTitle": true,
+        "titleBarStyle": "Overlay",
+        "visible": false,
         "center": true
       }
     ],

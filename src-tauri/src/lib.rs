@@ -20,7 +20,8 @@ use crate::db::Database;
 use crate::mail::imap_worker::SyncManager;
 use crate::mail::smtp_router::OutboxRouter;
 use crate::platform::window::{
-    apply_platform_window_style, attach_main_window_close_handler, setup_tray,
+    apply_platform_window_style, attach_main_window_lifecycle, restore_and_show_main_window,
+    setup_tray,
 };
 use crate::privacy::img_proxy::ImageProxyService;
 use crate::security::file_crypto::FileCrypto;
@@ -98,7 +99,7 @@ pub fn run() {
                 error!("Failed starting background IMAP workers: {err}");
             }
 
-            let db_for_close = db.clone();
+            let db_for_win = db.clone();
             app.manage(AppState {
                 db,
                 vault,
@@ -110,15 +111,11 @@ pub fn run() {
 
             if let Some(main_win) = app.get_webview_window("main") {
                 apply_platform_window_style(&main_win);
-                attach_main_window_close_handler(&main_win, move || {
-                    db_for_close
-                        .load_app_settings()
-                        .map(|s| s.minimize_to_tray_on_close)
-                        .unwrap_or(true)
-                });
+                restore_and_show_main_window(&main_win, &db_for_win);
+                attach_main_window_lifecycle(&main_win, db_for_win.clone());
             }
 
-            if let Err(err) = setup_tray(app.handle()) {
+            if let Err(err) = setup_tray(app.handle(), db_for_win) {
                 error!("Failed to initialize system tray: {err}");
             }
 
@@ -130,6 +127,7 @@ pub fn run() {
             commands::settings_update,
             commands::settings_set_gmail_oauth_client,
             commands::accounts_list,
+            commands::accounts_reorder,
             commands::folders_list,
             commands::account_add_app_password,
             commands::account_start_gmail_oauth,
@@ -147,6 +145,7 @@ pub fn run() {
             commands::outbox_enqueue,
             commands::outbox_list,
             commands::window_open_compose,
+            commands::window_set_theme,
         ])
         .run(tauri::generate_context!())
         .expect("error while running openMail application");

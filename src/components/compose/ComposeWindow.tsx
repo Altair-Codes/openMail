@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   CheckCircle2,
@@ -109,6 +110,39 @@ export function ComposeWindow() {
     setSignature(account.signature);
     setStatusBanner(`已切换发件账号：${account.displayName} <${account.email}>`);
   };
+
+  // Live sync when accounts are reordered in main window (updates dropdown & Alt+1~9 slots)
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    if (isTauriEnvironment()) {
+      void listen<string[]>('mail:accounts_reordered', (e) => {
+        const rank = new Map(e.payload.map((id, i) => [id, i]));
+        setAccounts((prev) =>
+          [...prev].sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999)),
+        );
+      }).then((fn) => {
+        unlisten = fn;
+      });
+    }
+
+    let ch: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      ch = new BroadcastChannel('openmail-sync');
+      ch.onmessage = (ev) => {
+        if (ev.data?.type === 'accounts_reordered' && Array.isArray(ev.data.orderedIds)) {
+          const rank = new Map((ev.data.orderedIds as string[]).map((id, i) => [id, i]));
+          setAccounts((prev) =>
+            [...prev].sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999)),
+          );
+        }
+      };
+    }
+
+    return () => {
+      unlisten?.();
+      ch?.close();
+    };
+  }, []);
 
   // Global Alt+1~9 shortcut (Option+1~9 on macOS via e.code)
   useEffect(() => {

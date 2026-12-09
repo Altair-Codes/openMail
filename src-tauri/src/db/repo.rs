@@ -8,7 +8,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AccountSummary, AppSettings, AttachmentMeta, ComposeAttachmentInput, EmailParticipant,
     FolderSummary, MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages,
-    SendEmailInput,
+    SendEmailInput, WindowBoundsState,
 };
 use crate::security::file_crypto::FileCrypto;
 
@@ -82,8 +82,11 @@ impl Database {
             INSERT INTO accounts (
               id, display_name, email, provider, auth_type, credential_key,
               imap_host, imap_port, smtp_host, smtp_port, proxy_url,
-              auto_append_sent, signature, color_hex, sync_status, status_detail
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'idle', '')
+              auto_append_sent, signature, color_hex, sync_status, status_detail, sort_order
+            ) VALUES (
+              ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'idle', '',
+              COALESCE((SELECT MAX(sort_order) + 1 FROM accounts), 0)
+            )
             ON CONFLICT(email) DO UPDATE SET
               display_name = excluded.display_name,
               provider = excluded.provider,
@@ -129,7 +132,7 @@ impl Database {
               a.sync_status, a.last_sync_at, COALESCE(a.status_detail, ''),
               (SELECT COUNT(*) FROM messages m WHERE m.account_id = a.id AND m.folder_role = 'inbox' AND m.is_unread = 1) AS unread_cnt
             FROM accounts a
-            ORDER BY a.rowid ASC
+            ORDER BY a.sort_order ASC, a.rowid ASC
             ",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -159,6 +162,19 @@ impl Database {
             res.push(item?);
         }
         Ok(res)
+    }
+
+    pub fn reorder_accounts(&self, ordered_ids: &[String]) -> AppResult<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        for (idx, account_id) in ordered_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE accounts SET sort_order = ?1 WHERE id = ?2",
+                params![idx as i64, account_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_account(&self, account_id: &str) -> AppResult<AccountSummary> {
@@ -928,6 +944,34 @@ impl Database {
         conn.execute(
             "
             INSERT INTO app_settings (key, value) VALUES ('settings', ?1)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            ",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_window_bounds(&self) -> AppResult<WindowBoundsState> {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'window_bounds'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(WindowBoundsState::default()),
+        }
+    }
+
+    pub fn save_window_bounds(&self, bounds: &WindowBoundsState) -> AppResult<()> {
+        let conn = self.lock()?;
+        let json = serde_json::to_string(bounds).map_err(|e| AppError::Internal(e.to_string()))?;
+        conn.execute(
+            "
+            INSERT INTO app_settings (key, value) VALUES ('window_bounds', ?1)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             ",
             params![json],

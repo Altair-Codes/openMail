@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { mailApi } from '../services/mailApi';
+import { applyThemeDom, transitionThemeWithErosion } from '../utils/themeTransition';
 import type {
   AccountSummary,
   AppSettings,
@@ -55,6 +56,9 @@ interface MailState {
   allowRemoteImagesForMessage: (id: string) => void;
   setPaneWidths: (sidebarWidth: number, listWidth: number) => void;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  setThemeWithTransition: (theme: AppSettings['theme']) => Promise<void>;
+  reorderAccounts: (orderedIds: string[]) => Promise<void>;
+  reorderCategories: (categoryOrder: MessageCategory[]) => Promise<void>;
   setDemoMode: (enabled: boolean) => Promise<void>;
   syncNow: (accountId?: string | null) => Promise<void>;
   showToast: (msg: string) => void;
@@ -67,14 +71,7 @@ const EMPTY_COUNTS: Record<MessageCategory, number> = {
   promotions: 0,
 };
 
-export function applyThemeClass(theme: AppSettings['theme']): void {
-  if (typeof document === 'undefined') return;
-  const prefersDark =
-    typeof window !== 'undefined' &&
-    window.matchMedia?.('(prefers-color-scheme: dark)').matches;
-  const shouldDark = theme === 'dark' || (theme === 'system' && prefersDark);
-  document.documentElement.classList.toggle('dark', shouldDark);
-}
+export const applyThemeClass = applyThemeDom;
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -82,13 +79,14 @@ export const useMailStore = create<MailState>((set, get) => ({
   initialized: false,
   settings: {
     theme: 'system',
-    sidebarWidth: 244,
-    listWidth: 356,
+    sidebarWidth: 268,
+    listWidth: 376,
     minimizeToTrayOnClose: true,
     previewWin11Controls: false,
     demoMode: false,
     gmailClientIdConfigured: false,
     gmailClientIdPreview: null,
+    categoryOrder: ['primary', 'transactions', 'updates', 'promotions'],
   },
   accounts: [],
   folders: [],
@@ -129,6 +127,9 @@ export const useMailStore = create<MailState>((set, get) => ({
       settings,
       accounts,
       folders,
+      selectedAccountId: null,
+      selectedMessageId: accounts.length === 0 ? null : get().selectedMessageId,
+      selectedMessageDetail: accounts.length === 0 ? null : get().selectedMessageDetail,
     });
 
     await get().refreshData();
@@ -161,6 +162,14 @@ export const useMailStore = create<MailState>((set, get) => ({
         } else if (payload.status === 'failed') {
           get().showToast(`发信重试中 (${payload.retryCount})：${payload.error ?? '网络异常'}`);
         }
+      },
+      onAccountsReordered: (orderedIds) => {
+        const rank = new Map(orderedIds.map((id, i) => [id, i]));
+        set((state) => ({
+          accounts: [...state.accounts].sort(
+            (a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999),
+          ),
+        }));
       },
     });
   },
@@ -391,6 +400,32 @@ export const useMailStore = create<MailState>((set, get) => ({
     const next = await mailApi.updateSettings(patch);
     applyThemeClass(next.theme);
     set({ settings: next });
+  },
+
+  setThemeWithTransition: async (theme) => {
+    transitionThemeWithErosion(theme, (t) => {
+      applyThemeClass(t);
+      set((state) => ({ settings: { ...state.settings, theme: t } }));
+    });
+    const next = await mailApi.updateSettings({ theme });
+    set({ settings: next });
+  },
+
+  reorderAccounts: async (orderedIds) => {
+    const rank = new Map(orderedIds.map((id, idx) => [id, idx]));
+    set((state) => ({
+      accounts: [...state.accounts].sort(
+        (a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999),
+      ),
+    }));
+    await mailApi.accountsReorder(orderedIds, get().settings.demoMode);
+  },
+
+  reorderCategories: async (categoryOrder) => {
+    set((state) => ({
+      settings: { ...state.settings, categoryOrder },
+    }));
+    await mailApi.updateSettings({ categoryOrder });
   },
 
   setDemoMode: async (enabled) => {

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::auth::oauth_gmail::run_gmail_loopback_pkce;
@@ -185,6 +185,17 @@ pub async fn account_start_gmail_oauth(
 }
 
 #[tauri::command]
+pub async fn accounts_reorder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ordered_ids: Vec<String>,
+) -> AppResult<()> {
+    state.db.reorder_accounts(&ordered_ids)?;
+    let _ = app.emit("mail:accounts_reordered", &ordered_ids);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn account_update_proxy(
     state: State<'_, AppState>,
     account_id: String,
@@ -327,9 +338,38 @@ pub async fn outbox_list(state: State<'_, AppState>) -> AppResult<Vec<OutboxItem
 #[tauri::command]
 pub async fn window_open_compose(
     app: AppHandle,
+    state: State<'_, AppState>,
     mode: String,
     reply_to_id: Option<String>,
     account_id: Option<String>,
 ) -> AppResult<()> {
-    open_compose_window(&app, &mode, reply_to_id.as_deref(), account_id.as_deref())
+    open_compose_window(
+        &app,
+        &state.db,
+        &mode,
+        reply_to_id.as_deref(),
+        account_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub async fn window_set_theme(app: AppHandle, theme: String) -> AppResult<()> {
+    let tauri_theme = match theme.as_str() {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_theme(tauri_theme);
+        #[cfg(target_os = "windows")]
+        {
+            let dark_opt = match theme.as_str() {
+                "dark" => Some(true),
+                "light" => Some(false),
+                _ => None,
+            };
+            let _ = window_vibrancy::apply_mica(&win, dark_opt);
+        }
+    }
+    Ok(())
 }

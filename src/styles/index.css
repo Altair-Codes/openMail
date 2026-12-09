@@ -2,15 +2,29 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+@property --theme-erode {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+
 :root {
   color-scheme: light dark;
   --mac-accent: #007aff;
-  --mac-sidebar-light: rgba(242, 243, 246, 0.72);
-  --mac-sidebar-dark: rgba(28, 30, 34, 0.76);
+  --mac-sidebar-light: rgba(242, 244, 248, 0.84);
+  --mac-sidebar-dark: rgba(24, 26, 30, 0.90);
   --mac-surface-light: rgba(255, 255, 255, 0.94);
   --mac-surface-dark: rgba(30, 32, 36, 0.96);
   --mac-border-light: rgba(15, 23, 42, 0.08);
   --mac-border-dark: rgba(255, 255, 255, 0.08);
+}
+
+html:not(.tauri-desktop) {
+  background-color: #f4f5f8;
+}
+
+html.dark:not(.tauri-desktop) {
+  background-color: #09090b;
 }
 
 html,
@@ -50,6 +64,110 @@ body,
 
 .mac-scrollbar::-webkit-scrollbar-thumb:hover {
   background: rgba(120, 125, 135, 0.48);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* 1200ms Bidirectional Soft Elliptical Theme Erosion */
+@keyframes openmail-erode-in {
+  from {
+    --theme-erode: 0%;
+  }
+  to {
+    --theme-erode: 175%;
+  }
+}
+
+@keyframes openmail-erode-out {
+  from {
+    --theme-erode: 175%;
+  }
+  to {
+    --theme-erode: 0%;
+  }
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html[data-theme-dir="to-dark"]::view-transition-old(root) {
+  z-index: 1;
+}
+
+html[data-theme-dir="to-dark"]::view-transition-new(root) {
+  z-index: 9999;
+  -webkit-mask-image: radial-gradient(
+    ellipse 145% 125% at 0% 0%,
+    #000 calc(var(--theme-erode) - 10%),
+    rgba(0, 0, 0, 0.45) calc(var(--theme-erode) - 4%),
+    transparent var(--theme-erode)
+  );
+  mask-image: radial-gradient(
+    ellipse 145% 125% at 0% 0%,
+    #000 calc(var(--theme-erode) - 10%),
+    rgba(0, 0, 0, 0.45) calc(var(--theme-erode) - 4%),
+    transparent var(--theme-erode)
+  );
+  animation: openmail-erode-in 1200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+html[data-theme-dir="to-light"]::view-transition-new(root) {
+  z-index: 1;
+}
+
+html[data-theme-dir="to-light"]::view-transition-old(root) {
+  z-index: 9999;
+  -webkit-mask-image: radial-gradient(
+    ellipse 145% 125% at 0% 0%,
+    #000 calc(var(--theme-erode) - 10%),
+    rgba(0, 0, 0, 0.45) calc(var(--theme-erode) - 4%),
+    transparent var(--theme-erode)
+  );
+  mask-image: radial-gradient(
+    ellipse 145% 125% at 0% 0%,
+    #000 calc(var(--theme-erode) - 10%),
+    rgba(0, 0, 0, 0.45) calc(var(--theme-erode) - 4%),
+    transparent var(--theme-erode)
+  );
+  animation: openmail-erode-out 1200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Fallback soft elliptical veil for WebViews without View Transitions API */
+.openmail-theme-veil {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9999;
+}
+
+.openmail-theme-veil--to-dark {
+  background: radial-gradient(
+    ellipse 145% 125% at 0% 0%,
+    rgba(18, 20, 26, 0.38) calc(var(--theme-erode) - 12%),
+    rgba(18, 20, 26, 0.14) calc(var(--theme-erode) - 4%),
+    transparent var(--theme-erode)
+  );
+  animation: openmail-erode-in 1200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.openmail-theme-veil--to-light {
+  background: radial-gradient(
+    ellipse 145% 125% at 0% 0%,
+    rgba(18, 20, 26, 0.42) calc(var(--theme-erode) - 12%),
+    rgba(18, 20, 26, 0.16) calc(var(--theme-erode) - 4%),
+    transparent var(--theme-erode)
+  );
+  animation: openmail-erode-out 1200ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @media (prefers-reduced-motion: reduce) {

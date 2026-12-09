@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
+import App from '../App';
 import { ComposeWindow } from '../components/compose/ComposeWindow';
 import { mailApi } from '../services/mailApi';
 import { useMailStore } from '../stores/useMailStore';
@@ -7,11 +8,25 @@ import {
   buildMailImgProxyUrl,
   prepareMailHtmlForIframe,
 } from '../utils/sanitizeMailHtml';
+import { transitionThemeWithErosion } from '../utils/themeTransition';
 
 describe('openMail Milestone 1 & Privacy Sanitizer', () => {
   beforeEach(() => {
     localStorage.clear();
     mailApi.resetDemoSandbox();
+    useMailStore.setState({
+      initialized: false,
+      accounts: [],
+      folders: [],
+      messages: [],
+      selectedAccountId: null,
+      selectedFolderRole: 'inbox',
+      selectedCategory: 'all',
+      selectedMessageId: null,
+      selectedMessageDetail: null,
+      searchKeyword: '',
+      searchResults: null,
+    });
   });
 
   it('persists clamped three-pane widths across store updates', () => {
@@ -115,5 +130,59 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     expect(imgs.some((img) => img.getAttribute('src') === expectedProxy)).toBe(true);
     // 1x1 tracking pixels stay blocked even after loading visible images
     expect(allowed.srcDoc).not.toContain('https://tracker.test/open.gif');
+  });
+
+  it('renders single unified onboarding card in App when zero accounts exist', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getAllByText('欢迎使用 openMail')).toHaveLength(1);
+    });
+    expect(screen.queryByText('全部')).not.toBeInTheDocument();
+  });
+
+  it('persists account & category drag order and updates Alt+1..9 compose mapping', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    const ids = useMailStore.getState().accounts.map((a) => a.id);
+    const rotated = [ids[2], ids[0], ids[1], ...ids.slice(3)];
+    await useMailStore.getState().reorderAccounts(rotated);
+    expect(useMailStore.getState().accounts[0].id).toBe(ids[2]);
+
+    await useMailStore
+      .getState()
+      .reorderCategories(['promotions', 'updates', 'transactions', 'primary']);
+    expect(useMailStore.getState().settings.categoryOrder).toEqual([
+      'promotions',
+      'updates',
+      'transactions',
+      'primary',
+    ]);
+
+    render(<ComposeWindow />);
+    await waitFor(() => {
+      expect(screen.getAllByText(/Alt\+1/).length).toBeGreaterThan(0);
+    });
+    fireEvent.keyDown(window, { altKey: true, code: 'Digit1', key: '1' });
+    await waitFor(() => {
+      expect((screen.getByLabelText('签名档') as HTMLTextAreaElement).value).toContain(
+        'Dev Demo',
+      );
+    });
+  });
+
+  it('applies bidirectional elliptical erosion direction attributes on Light/Dark switches', () => {
+    document.documentElement.classList.remove('dark');
+    transitionThemeWithErosion('dark', (t) => {
+      document.documentElement.classList.toggle('dark', t === 'dark');
+    });
+    expect(document.documentElement.getAttribute('data-theme-dir')).toBe('to-dark');
+    expect(document.querySelector('.openmail-theme-veil--to-dark')).toBeInTheDocument();
+
+    transitionThemeWithErosion('light', (t) => {
+      document.documentElement.classList.toggle('dark', t === 'dark');
+    });
+    expect(document.documentElement.getAttribute('data-theme-dir')).toBe('to-light');
+    expect(document.querySelector('.openmail-theme-veil--to-light')).toBeInTheDocument();
   });
 });

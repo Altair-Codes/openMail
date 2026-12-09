@@ -24,6 +24,7 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
     settings,
     accounts,
     updateSettings,
+    setThemeWithTransition,
     setDemoMode,
     refreshData,
     showToast,
@@ -158,7 +159,7 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
                   <button
                     key={theme}
                     type="button"
-                    onClick={() => void updateSettings({ theme })}
+                    onClick={() => void setThemeWithTransition(theme)}
                     className={`py-2.5 rounded-xl border font-medium cursor-pointer ${
                       settings.theme === theme
                         ? 'border-[#007aff] bg-[#007aff]/10 text-[#007aff]'

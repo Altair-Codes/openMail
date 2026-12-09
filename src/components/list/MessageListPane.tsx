@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Bell,
@@ -10,8 +10,9 @@ import {
   Tag,
   UserCheck,
 } from 'lucide-react';
+import { usePointerReorder } from '../../hooks/usePointerReorder';
 import { useMailStore } from '../../stores/useMailStore';
-import type { CategoryFilter, FolderRole } from '../../types/mail';
+import type { FolderRole, MessageCategory } from '../../types/mail';
 
 interface MessageListPaneProps {
   width: number;
@@ -27,43 +28,35 @@ const FOLDER_TITLES: Record<FolderRole, string> = {
   custom: '自定义文件夹',
 };
 
-const CATEGORY_PILLS: Array<{
-  id: CategoryFilter;
-  label: string;
-  icon: typeof Sparkles;
-  activeClass: string;
-}> = [
+const CATEGORY_META: Record<
+  MessageCategory,
   {
-    id: 'all',
-    label: '全部',
-    icon: Sparkles,
-    activeClass: 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-900',
-  },
-  {
-    id: 'primary',
+    label: string;
+    icon: typeof Sparkles;
+    activeClass: string;
+  }
+> = {
+  primary: {
     label: '主要',
     icon: UserCheck,
     activeClass: 'bg-[#007aff] text-white',
   },
-  {
-    id: 'transactions',
+  transactions: {
     label: '交易',
     icon: ShoppingBag,
     activeClass: 'bg-emerald-600 text-white',
   },
-  {
-    id: 'updates',
+  updates: {
     label: '更新',
     icon: Bell,
     activeClass: 'bg-indigo-600 text-white',
   },
-  {
-    id: 'promotions',
+  promotions: {
     label: '推广',
     icon: Tag,
     activeClass: 'bg-amber-500 text-white',
   },
-];
+};
 
 function formatRelativeTime(unixSec: number): string {
   const date = new Date(unixSec * 1000);
@@ -87,6 +80,7 @@ function formatRelativeTime(unixSec: number): string {
 
 export function MessageListPane({ width }: MessageListPaneProps) {
   const {
+    settings,
     accounts,
     selectedAccountId,
     selectedFolderRole,
@@ -105,9 +99,30 @@ export function MessageListPane({ width }: MessageListPaneProps) {
     setUnreadOnly,
     selectMessage,
     loadMoreMessages,
+    reorderCategories,
   } = useMailStore();
 
   const parentRef = useRef<HTMLDivElement>(null);
+
+  const categoryOrder = useMemo(
+    () =>
+      settings.categoryOrder?.length === 4
+        ? settings.categoryOrder
+        : (['primary', 'transactions', 'updates', 'promotions'] as MessageCategory[]),
+    [settings.categoryOrder],
+  );
+
+  const {
+    orderedIds: orderedCategories,
+    draggingId: draggingCategoryId,
+    registerRef: registerCategoryRef,
+    handlePointerDown: handleCategoryPointerDown,
+    shouldSuppressClick: shouldSuppressCategoryClick,
+  } = usePointerReorder({
+    ids: categoryOrder,
+    axis: 'x',
+    onCommit: (nextIds) => void reorderCategories(nextIds as MessageCategory[]),
+  });
 
   const displayMessages = searchResults !== null ? searchResults : messages;
   const accountMap = new Map(accounts.map((a) => [a.id, a]));
@@ -136,6 +151,8 @@ export function MessageListPane({ width }: MessageListPaneProps) {
       void loadMoreMessages();
     }
   };
+
+  const totalCountAllCategories = Object.values(categoryCounts).reduce((a, b) => a + b, 0);
 
   return (
     <section
@@ -169,29 +186,66 @@ export function MessageListPane({ width }: MessageListPaneProps) {
           </button>
         </div>
 
-        {/* macOS Sequoia Mail Capsule Categories */}
+        {/* macOS Sequoia Mail Capsule Categories (4 category pills support horizontal drag-to-reorder) */}
         {searchResults === null && (
-          <div className="flex items-center gap-1 overflow-x-auto pb-0.5 no-scrollbar">
-            {CATEGORY_PILLS.map((pill) => {
-              const Icon = pill.icon;
-              const active = selectedCategory === pill.id;
-              const count =
-                pill.id === 'all'
-                  ? Object.values(categoryCounts).reduce((a, b) => a + b, 0)
-                  : categoryCounts[pill.id];
+          <div
+            className="flex flex-wrap items-center gap-1"
+            title="可横向拖拽分类胶囊调整显示顺序"
+          >
+            <button
+              type="button"
+              onClick={() => void setCategory('all')}
+              className={`shrink-0 flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium transition cursor-pointer ${
+                selectedCategory === 'all'
+                  ? 'bg-zinc-900 text-white dark:bg-white dark:text-zinc-900'
+                  : 'bg-black/5 dark:bg-white/8 text-zinc-600 dark:text-zinc-300 hover:bg-black/10 dark:hover:bg-white/12'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>全部</span>
+              {totalCountAllCategories > 0 && (
+                <span
+                  className={`text-[10px] ${
+                    selectedCategory === 'all' ? 'opacity-85' : 'text-zinc-400'
+                  }`}
+                >
+                  {totalCountAllCategories}
+                </span>
+              )}
+            </button>
+
+            {orderedCategories.map((catId) => {
+              const cat = catId as MessageCategory;
+              const meta = CATEGORY_META[cat];
+              if (!meta) return null;
+              const Icon = meta.icon;
+              const active = selectedCategory === cat;
+              const dragging = draggingCategoryId === cat;
+              const count = categoryCounts[cat] ?? 0;
+
               return (
                 <button
-                  key={pill.id}
+                  key={cat}
+                  ref={registerCategoryRef(cat)}
                   type="button"
-                  onClick={() => void setCategory(pill.id)}
-                  className={`shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium transition cursor-pointer ${
+                  data-reorder-category={cat}
+                  onPointerDown={(e) => handleCategoryPointerDown(cat, e)}
+                  onClick={() => {
+                    if (shouldSuppressCategoryClick()) return;
+                    void setCategory(cat);
+                  }}
+                  className={`shrink-0 flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium transition touch-none cursor-grab active:cursor-grabbing ${
+                    dragging
+                      ? 'scale-105 shadow-md ring-2 ring-[#007aff]/60 z-20'
+                      : ''
+                  } ${
                     active
-                      ? pill.activeClass
+                      ? meta.activeClass
                       : 'bg-black/5 dark:bg-white/8 text-zinc-600 dark:text-zinc-300 hover:bg-black/10 dark:hover:bg-white/12'
                   }`}
                 >
                   <Icon className="w-3 h-3" />
-                  <span>{pill.label}</span>
+                  <span>{meta.label}</span>
                   {count > 0 && (
                     <span className={`text-[10px] ${active ? 'opacity-85' : 'text-zinc-400'}`}>
                       {count}
@@ -212,14 +266,8 @@ export function MessageListPane({ width }: MessageListPaneProps) {
       >
         {displayMessages.length === 0 && !loadingList ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 text-zinc-400 dark:text-zinc-500">
-            <p className="text-sm font-medium">
-              {accounts.length === 0 ? '欢迎使用 openMail' : '当前视图暂无邮件'}
-            </p>
-            <p className="text-xs mt-1">
-              {accounts.length === 0
-                ? '添加邮箱账号后，邮件将按主要/交易/更新/推广自动分类呈现'
-                : '可切换分类胶囊、账号或取消「未读」筛选'}
-            </p>
+            <p className="text-sm font-medium">当前视图暂无邮件</p>
+            <p className="text-xs mt-1">可切换分类胶囊、账号或取消「未读」筛选</p>
           </div>
         ) : (
           <div
@@ -256,7 +304,6 @@ export function MessageListPane({ width }: MessageListPaneProps) {
                         : 'bg-transparent hover:bg-black/4 dark:hover:bg-white/6 border-transparent border-b-black/5 dark:border-b-white/5 text-zinc-900 dark:text-zinc-100'
                     }`}
                   >
-                    {/* Top row: Unread dot + Account dot + Sender + Time */}
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span
@@ -307,7 +354,6 @@ export function MessageListPane({ width }: MessageListPaneProps) {
                       </div>
                     </div>
 
-                    {/* Subject */}
                     <div
                       className={`text-[12.5px] truncate pl-3.5 ${
                         msg.isUnread ? 'font-semibold' : 'font-normal'
@@ -316,7 +362,6 @@ export function MessageListPane({ width }: MessageListPaneProps) {
                       {msg.subject}
                     </div>
 
-                    {/* Snippet */}
                     <div
                       className={`text-[11.5px] truncate pl-3.5 ${
                         selected ? 'text-white/80' : 'text-zinc-500 dark:text-zinc-400'

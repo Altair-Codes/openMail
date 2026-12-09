@@ -22,7 +22,8 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
           color_hex TEXT DEFAULT '#007aff',
           sync_status TEXT DEFAULT 'idle',
           status_detail TEXT DEFAULT '',
-          last_sync_at INTEGER
+          last_sync_at INTEGER,
+          sort_order INTEGER DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS folders (
@@ -131,5 +132,26 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
         );
         ",
     )?;
+
+    // Idempotent column migration for existing encrypted databases
+    let mut has_sort_order = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(accounts)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if name == "sort_order" {
+                has_sort_order = true;
+                break;
+            }
+        }
+    }
+    if !has_sort_order {
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN sort_order INTEGER DEFAULT 0",
+            [],
+        )?;
+    }
+
     Ok(())
 }

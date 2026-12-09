@@ -180,6 +180,7 @@ export interface AppSettings {
   demoMode: boolean;
   gmailClientIdConfigured: boolean;
   gmailClientIdPreview: string | null;
+  categoryOrder: MessageCategory[];
 }
 
 export interface ProviderPreset {

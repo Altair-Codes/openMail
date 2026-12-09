@@ -29,16 +29,25 @@ export function isTauriEnvironment(): boolean {
 }
 
 const SETTINGS_STORAGE_KEY = 'openmail.settings.v1';
+const DEMO_ORDER_STORAGE_KEY = 'openmail.demoOrder.v1';
+
+const DEFAULT_CATEGORY_ORDER: MessageCategory[] = [
+  'primary',
+  'transactions',
+  'updates',
+  'promotions',
+];
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'system',
-  sidebarWidth: 244,
-  listWidth: 356,
+  sidebarWidth: 268,
+  listWidth: 376,
   minimizeToTrayOnClose: true,
   previewWin11Controls: false,
   demoMode: false,
   gmailClientIdConfigured: false,
   gmailClientIdPreview: null,
+  categoryOrder: [...DEFAULT_CATEGORY_ORDER],
 };
 
 // In-memory Sandbox state (only populated when demoMode is explicitly enabled)
@@ -93,6 +102,27 @@ class DemoSandbox {
   }
 }
 
+function applyStoredDemoOrder(accounts: AccountSummary[]): AccountSummary[] {
+  try {
+    const raw = localStorage.getItem(DEMO_ORDER_STORAGE_KEY);
+    if (!raw) return accounts;
+    const order = JSON.parse(raw) as string[];
+    const rank = new Map(order.map((id, idx) => [id, idx]));
+    return [...accounts].sort(
+      (a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999),
+    );
+  } catch {
+    return accounts;
+  }
+}
+
+export function saveStoredDemoOrder(order: string[]): void {
+  try {
+    localStorage.setItem(DEMO_ORDER_STORAGE_KEY, JSON.stringify(order));
+  } catch {
+    // ignore
+  }
+}
 const demoSandbox = new DemoSandbox(true);
 const emptyBrowserSandbox = new DemoSandbox(false);
 
@@ -105,10 +135,15 @@ function pickSandbox(demoMode: boolean): DemoSandbox | null {
 export function loadLocalSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS };
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    if (!raw) return { ...DEFAULT_SETTINGS, categoryOrder: [...DEFAULT_CATEGORY_ORDER] };
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const catOrder =
+      Array.isArray(parsed.categoryOrder) && parsed.categoryOrder.length === 4
+        ? parsed.categoryOrder
+        : [...DEFAULT_CATEGORY_ORDER];
+    return { ...DEFAULT_SETTINGS, ...parsed, categoryOrder: catOrder };
   } catch {
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, categoryOrder: [...DEFAULT_CATEGORY_ORDER] };
   }
 }
 
@@ -166,10 +201,26 @@ export const mailApi = {
   async accountsList(demoMode: boolean): Promise<AccountSummary[]> {
     const sb = pickSandbox(demoMode);
     if (sb) {
+      sb.accounts = applyStoredDemoOrder(sb.accounts);
       sb.recalcUnread();
       return structuredClone(sb.accounts);
     }
     return invoke<AccountSummary[]>('accounts_list');
+  },
+
+  async accountsReorder(orderedIds: string[], demoMode: boolean): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      saveStoredDemoOrder(orderedIds);
+      sb.accounts = applyStoredDemoOrder(sb.accounts);
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel('openmail-sync');
+        ch.postMessage({ type: 'accounts_reordered', orderedIds });
+        ch.close();
+      }
+      return;
+    }
+    return invoke<void>('accounts_reorder', { orderedIds });
   },
 
   async foldersList(demoMode: boolean, accountId?: string | null): Promise<FolderSummary[]> {
@@ -500,6 +551,7 @@ export const mailApi = {
     onNewMessages: (p: NewMessagesEventPayload) => void;
     onAuthStatus: (p: AuthStatusEventPayload) => void;
     onOutboxResult: (p: OutboxDeliveryEventPayload) => void;
+    onAccountsReordered?: (orderedIds: string[]) => void;
   }): Promise<UnlistenFn[]> {
     if (!isTauriEnvironment()) return [];
     const u1 = await listen<NewMessagesEventPayload>('mail:new_messages', (e) =>
@@ -512,7 +564,10 @@ export const mailApi = {
       'outbox:delivery_result',
       (e) => handlers.onOutboxResult(e.payload),
     );
-    return [u1, u2, u3];
+    const u4 = await listen<string[]>('mail:accounts_reordered', (e) =>
+      handlers.onAccountsReordered?.(e.payload),
+    );
+    return [u1, u2, u3, u4];
   },
 
   resetDemoSandbox() {

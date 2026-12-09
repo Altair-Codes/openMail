@@ -596,3 +596,52 @@ async fn remote_image_proxy_strips_referer_cookie_and_uses_neutral_ua() {
     assert!(!captured.contains("cookie:"));
     assert!(captured.contains("user-agent: mozilla/5.0 (windows nt 10.0"));
 }
+
+#[test]
+fn accounts_reorder_persists_sort_order_across_reopen() {
+    let dir = temp_test_dir("reorder");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+
+    {
+        let db = Database::open_encrypted(&db_path, &master).unwrap();
+        for (idx, id) in ["acc-a", "acc-b", "acc-c"].iter().enumerate() {
+            db.insert_or_update_account(&NewAccountRecord {
+                id: id.to_string(),
+                display_name: format!("Account {idx}"),
+                email: format!("{id}@example.com"),
+                provider: "icloud".to_string(),
+                auth_type: "app_password".to_string(),
+                credential_key: format!("openmail:{id}"),
+                imap_host: "imap.mail.me.com".to_string(),
+                imap_port: 993,
+                smtp_host: "smtp.mail.me.com".to_string(),
+                smtp_port: 587,
+                proxy_url: None,
+                auto_append_sent: false,
+                signature: "Sig".to_string(),
+                color_hex: "#007aff".to_string(),
+            })
+            .unwrap();
+        }
+        db.reorder_accounts(&[
+            "acc-c".to_string(),
+            "acc-a".to_string(),
+            "acc-b".to_string(),
+        ])
+        .unwrap();
+    }
+
+    let reopened = Database::open_encrypted(&db_path, &master).unwrap();
+    let ids: Vec<String> = reopened
+        .list_accounts()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(ids, vec!["acc-c", "acc-a", "acc-b"]);
+
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}

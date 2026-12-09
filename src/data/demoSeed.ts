@@ -269,7 +269,7 @@ export function createDemoMessages(): MessageDetail[] {
       'Q4 openMail 桌面端多账号同步架构评审纪要',
       '附件包含最新的 Rust IMAP IDLE 心跳时序图与 SQLCipher 密钥派生说明，请在周五前确认。',
       `
-        <div style="font-family: -apple-system, sans-serif; line-height: 1.7; color: #1f2937;">
+        <div style="font-family: -apple-system, sans-serif; line-height: 1.7;">
           <p>Hi，</p>
           <p>今天的桌面端架构评审已整理完成，重点确认了以下三项硬指标：</p>
           <ul>

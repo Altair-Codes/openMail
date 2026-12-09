@@ -361,30 +361,38 @@ pub fn parse_and_store_raw_email(input: ParseEmailInput<'_>) -> AppResult<NewMes
 
     let msg_id_pk = format!("{account_id}:{folder_role}:{uid}");
 
+    // Replace inline cid: images across ALL MIME parts (including html_body & other_parts)
+    for part in parsed.parts() {
+        let Some(raw_cid) = part.content_id() else {
+            continue;
+        };
+        let cid_val = raw_cid.trim().trim_matches(|c| c == '<' || c == '>');
+        if cid_val.is_empty() {
+            continue;
+        }
+        let mime_type = part_mime_type(part);
+        if !mime_type.starts_with("image/") {
+            continue;
+        }
+        let bytes = part.decoded();
+        if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
+            continue;
+        }
+        let data_uri = format!("data:{mime_type};base64,{}", B64.encode(bytes.as_ref()));
+        body_html = replace_cid_case_insensitive(&body_html, cid_val, &data_uri);
+    }
+
     let mut attachments = Vec::new();
     for (idx, part) in parsed.attachments().enumerate() {
         let filename = part
             .attachment_name()
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("attachment-{}.bin", idx + 1));
-        let mime_type = part
-            .content_type()
-            .map(|ct| {
-                ct.subtype()
-                    .map(|sub| format!("{}/{}", ct.ctype(), sub))
-                    .unwrap_or_else(|| ct.ctype().to_string())
-            })
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        let cid = part.content_id().map(|s| s.trim_matches(|c| c == '<' || c == '>').to_string());
+        let mime_type = part_mime_type(part);
+        let cid = part
+            .content_id()
+            .map(|s| s.trim_matches(|c| c == '<' || c == '>').to_string());
         let bytes = part.decoded();
-
-        // Replace small inline cid: images directly with safe data URI in sanitized HTML
-        if let Some(ref cid_val) = cid {
-            if mime_type.starts_with("image/") && bytes.len() <= 2 * 1024 * 1024 {
-                let data_uri = format!("data:{mime_type};base64,{}", B64.encode(bytes.as_ref()));
-                body_html = body_html.replace(&format!("cid:{cid_val}"), &data_uri);
-            }
-        }
 
         attachments.push(NewAttachmentRecord {
             id: format!("{msg_id_pk}:att:{idx}"),
@@ -429,6 +437,34 @@ pub fn parse_and_store_raw_email(input: ParseEmailInput<'_>) -> AppResult<NewMes
     })
 }
 
+fn part_mime_type(part: mail_parser::MessagePart<'_>) -> String {
+    part.content_type()
+        .map(|ct| {
+            ct.subtype()
+                .map(|sub| format!("{}/{}", ct.ctype(), sub))
+                .unwrap_or_else(|| ct.ctype().to_string())
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string())
+}
+
+fn replace_cid_case_insensitive(html: &str, cid_val: &str, data_uri: &str) -> String {
+    let target = format!("cid:{cid_val}");
+    let lower_html = html.to_ascii_lowercase();
+    let lower_target = target.to_ascii_lowercase();
+    if !lower_html.contains(&lower_target) {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut last = 0;
+    for (idx, _) in lower_html.match_indices(&lower_target) {
+        out.push_str(&html[last..idx]);
+        out.push_str(data_uri);
+        last = idx + target.len();
+    }
+    out.push_str(&html[last..]);
+    out
+}
+
 fn sha2_digest(bytes: &[u8]) -> [u8; 16] {
     use sha2::{Digest, Sha256};
     let full = Sha256::digest(bytes);
@@ -461,4 +497,20 @@ fn strip_html_tags(html: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_cid_case_insensitive;
+
+    #[test]
+    fn replaces_inline_cid_case_insensitively() {
+        let html = r#"<img src="CID:Logo_01@Example.Com"><img src="cid:logo_01@example.com">"#;
+        let out = replace_cid_case_insensitive(html, "logo_01@example.com", "data:image/png;base64,AA==");
+        assert!(!out.to_ascii_lowercase().contains("cid:"));
+        assert_eq!(
+            out,
+            r#"<img src="data:image/png;base64,AA=="><img src="data:image/png;base64,AA==">"#
+        );
+    }
 }

@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
+use crate::mail::proxy_dial::apply_proxy_to_reqwest_builder;
 use crate::security::file_crypto::FileCrypto;
 
 const NEUTRAL_UA: &str =
@@ -42,6 +43,8 @@ impl ImageProxyService {
                         .header("Content-Type", content_type)
                         .header("Cache-Control", "private, max-age=86400")
                         .header("X-Content-Type-Options", "nosniff")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header("Cross-Origin-Resource-Policy", "cross-origin")
                         .body(bytes)
                         .unwrap_or_else(|_| Response::new(Vec::new()));
                     responder.respond(resp);
@@ -51,6 +54,8 @@ impl ImageProxyService {
                     let resp = Response::builder()
                         .status(StatusCode::BAD_GATEWAY)
                         .header("Content-Type", "text/plain; charset=utf-8")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header("Cross-Origin-Resource-Policy", "cross-origin")
                         .body(err.to_string().into_bytes())
                         .unwrap_or_else(|_| Response::new(Vec::new()));
                     responder.respond(resp);
@@ -169,16 +174,11 @@ pub async fn fetch_remote_image_stripped(
         attempt.follow()
     });
 
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .default_headers(headers)
         .redirect(redirect_policy);
-
-    if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let proxy = reqwest::Proxy::all(p)
-            .map_err(|e| AppError::InvalidInput(format!("图片代理无效: {e}")))?;
-        builder = builder.proxy(proxy);
-    }
+    let builder = apply_proxy_to_reqwest_builder(builder, proxy_url)?;
 
     let client = builder
         .build()
@@ -188,7 +188,7 @@ pub async fn fetch_remote_image_stripped(
         .get(url.clone())
         .send()
         .await
-        .map_err(|e| AppError::Network(format!("代拉远程图片失败: {e}")))?;
+        .map_err(|e| AppError::Network(format!("代拉远程图片失败: {}", format_error_chain(&e))))?;
 
     if !resp.status().is_success() {
         return Err(AppError::Network(format!("远程图片返回状态 {}", resp.status())));
@@ -229,6 +229,12 @@ pub async fn fetch_remote_image_stripped(
         "image/gif".to_string()
     } else if bytes.starts_with(b"RIFF") {
         "image/webp".to_string()
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp".to_string()
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        "image/x-icon".to_string()
+    } else if bytes.windows(4).take(128).any(|w| w.eq_ignore_ascii_case(b"<svg")) {
+        "image/svg+xml".to_string()
     } else {
         return Err(AppError::InvalidInput(format!(
             "非图片 MIME 类型已拦截: {content_type}"
@@ -236,6 +242,16 @@ pub async fn fetch_remote_image_stripped(
     };
 
     Ok((final_ct, bytes.to_vec()))
+}
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(src) = current {
+        parts.push(src.to_string());
+        current = src.source();
+    }
+    parts.join(" -> ")
 }
 
 fn pack_cached_image(content_type: &str, bytes: &[u8]) -> Vec<u8> {
@@ -273,5 +289,22 @@ mod tests {
         assert!(validate_safe_remote_image_url("http://localhost/secret").is_err());
         assert!(validate_safe_remote_image_url("file:///etc/passwd").is_err());
         assert!(validate_safe_remote_image_url("https://avatars.githubusercontent.com/u/1").is_ok());
+    }
+
+    #[test]
+    fn normalizes_socks_proxy_for_remote_dns_and_preserves_http() {
+        use crate::mail::proxy_dial::normalize_proxy_url_for_reqwest;
+        assert_eq!(
+            normalize_proxy_url_for_reqwest("socks5://127.0.0.1:7890"),
+            "socks5h://127.0.0.1:7890"
+        );
+        assert_eq!(
+            normalize_proxy_url_for_reqwest("socks4://127.0.0.1:1080"),
+            "socks4a://127.0.0.1:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url_for_reqwest("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
     }
 }

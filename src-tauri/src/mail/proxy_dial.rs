@@ -234,16 +234,35 @@ pub async fn connect_tls_with_proxy(
     Ok(MailStream::Tls(Box::new(tls)))
 }
 
-pub fn build_reqwest_client(proxy_url: Option<&str>, timeout_secs: u64) -> AppResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::none());
+pub fn normalize_proxy_url_for_reqwest(raw_proxy: &str) -> String {
+    let trimmed = raw_proxy.trim();
+    if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("socks4://") {
+        format!("socks4a://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
 
+pub fn apply_proxy_to_reqwest_builder(
+    mut builder: reqwest::ClientBuilder,
+    proxy_url: Option<&str>,
+) -> AppResult<reqwest::ClientBuilder> {
     if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let proxy = reqwest::Proxy::all(raw_proxy)
+        let normalized = normalize_proxy_url_for_reqwest(raw_proxy);
+        let proxy = reqwest::Proxy::all(&normalized)
             .map_err(|e| AppError::InvalidInput(format!("Reqwest 代理配置无效: {e}")))?;
         builder = builder.proxy(proxy);
     }
+    Ok(builder)
+}
+
+pub fn build_reqwest_client(proxy_url: Option<&str>, timeout_secs: u64) -> AppResult<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = apply_proxy_to_reqwest_builder(builder, proxy_url)?;
 
     builder
         .build()

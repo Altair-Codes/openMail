@@ -288,4 +288,57 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     });
     expect(useMailStore.getState().toast).toMatch(/已将 \d+ 封邮件标为已读/);
   });
+
+  it('renders inline SVG placeholders instead of broken images when blocked, and supports protocol-relative & browser demo URLs', () => {
+    const html = `
+      <div>
+        <img src="//cdn.test/banner.png" width="480" height="160" alt="Banner" />
+        <img src="https://avatars.githubusercontent.com/u/54536011?s=96&v=4" alt="Avatar" />
+      </div>
+    `;
+    const blocked = prepareMailHtmlForIframe({
+      rawHtml: html,
+      plainTextFallback: '',
+      accountId: 'acc-1',
+      allowRemoteImages: false,
+      darkMode: true,
+      demoMode: false,
+    });
+    expect(blocked.blockedRemoteCount).toBe(2);
+    const blockedDoc = new DOMParser().parseFromString(blocked.srcDoc, 'text/html');
+    const blockedImgs = Array.from(blockedDoc.querySelectorAll('img'));
+    expect(blockedImgs).toHaveLength(2);
+    for (const img of blockedImgs) {
+      expect(img.getAttribute('src')).toMatch(/^data:image\/svg\+xml;charset=utf-8,/);
+      expect(img.hasAttribute('width')).toBe(false);
+      expect(img.hasAttribute('height')).toBe(false);
+    }
+
+    const desktopAllowed = prepareMailHtmlForIframe({
+      rawHtml: html,
+      plainTextFallback: '',
+      accountId: 'acc-1',
+      allowRemoteImages: true,
+      darkMode: true,
+      demoMode: false,
+    });
+    expect(desktopAllowed.srcDoc).toContain(
+      encodeURIComponent('https://cdn.test/banner.png'),
+    );
+
+    const browserDemoAllowed = prepareMailHtmlForIframe({
+      rawHtml: html,
+      plainTextFallback: '',
+      accountId: 'acc-1',
+      allowRemoteImages: true,
+      darkMode: false,
+      demoMode: true,
+    });
+    const demoDoc = new DOMParser().parseFromString(browserDemoAllowed.srcDoc, 'text/html');
+    const demoImgs = Array.from(demoDoc.querySelectorAll('img'));
+    expect(demoImgs[1].getAttribute('src')).toBe(
+      'https://avatars.githubusercontent.com/u/54536011?s=96&v=4',
+    );
+    expect(demoImgs[1].getAttribute('referrerpolicy')).toBe('no-referrer');
+  });
 });

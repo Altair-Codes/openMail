@@ -1,9 +1,11 @@
 import { useState } from 'react';
-import { CheckCircle2, KeyRound, Loader2, Shield, X } from 'lucide-react';
+import { CheckCircle2, ChevronDown, Key, KeyRound, Loader2, Shield, X } from 'lucide-react';
 import { PROVIDER_PRESETS } from '../../data/demoSeed';
 import { mailApi } from '../../services/mailApi';
 import { useMailStore } from '../../stores/useMailStore';
 import type { MailProvider } from '../../types/mail';
+
+type GmailAuthMode = 'oauth2' | 'app_password';
 
 interface AccountWizardModalProps {
   open: boolean;
@@ -27,6 +29,11 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
   const [autoAppendSent, setAutoAppendSent] = useState(true);
   const [signature, setSignature] = useState('Sent from openMail');
   const [colorHex, setColorHex] = useState('#e11d48');
+  const [gmailAuthMode, setGmailAuthMode] = useState<GmailAuthMode>('oauth2');
+  const [gmailClientId, setGmailClientId] = useState('');
+  const [gmailClientSecret, setGmailClientSecret] = useState('');
+  const [showOAuthConfig, setShowOAuthConfig] = useState(false);
+  const [savingOAuthClient, setSavingOAuthClient] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -37,6 +44,9 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
   const handleSelectProvider = (p: MailProvider) => {
     setProvider(p);
     setErrorMsg(null);
+    if (p === 'gmail') {
+      setGmailAuthMode('oauth2');
+    }
     const preset = PROVIDER_PRESETS.find((x) => x.provider === p);
     if (!preset) return;
     setImapHost(preset.imapHost);
@@ -47,20 +57,58 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
     setProxyUrl(preset.recommendProxy ? 'socks5://127.0.0.1:7890' : '');
   };
 
+  const persistInlineGmailClient = async () => {
+    const cleanId = gmailClientId.trim();
+    if (!cleanId) {
+      throw new Error('请填写 Google OAuth Client ID');
+    }
+    const updated = await mailApi.saveGmailOAuthClient(cleanId, gmailClientSecret.trim());
+    useMailStore.setState({ settings: updated });
+    setGmailClientId('');
+    setGmailClientSecret('');
+    setShowOAuthConfig(false);
+    return updated;
+  };
+
+  const handleSaveInlineGmailClient = async () => {
+    setErrorMsg(null);
+    setSavingOAuthClient(true);
+    try {
+      await persistInlineGmailClient();
+      showToast('Gmail OAuth2 Client 凭据已安全存入系统钥匙串');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingOAuthClient(false);
+    }
+  };
+
+  const isGmailOAuthFlow = provider === 'gmail' && gmailAuthMode === 'oauth2';
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setSubmitting(true);
     try {
       // 如果当前处于 Demo 模式且正在接入真实账号，自动切换到真实模式以便写入 SQLCipher/Keyring
-      const useRealBackend = !settings.demoMode || password.trim().length > 0 || provider === 'gmail';
+      const useRealBackend = !settings.demoMode || password.trim().length > 0 || isGmailOAuthFlow;
       const targetDemoMode = !useRealBackend;
 
       if (settings.demoMode && useRealBackend) {
         await updateSettings({ demoMode: false });
       }
 
-      if (provider === 'gmail') {
+      if (isGmailOAuthFlow) {
+        let clientReady = settings.gmailClientIdConfigured;
+        if (gmailClientId.trim()) {
+          const updated = await persistInlineGmailClient();
+          clientReady = updated.gmailClientIdConfigured;
+        }
+        if (!clientReady) {
+          throw new Error(
+            '未检测到 Gmail OAuth Client ID。请先在上方填写您的 Google 桌面端 OAuth Client ID，或切换为「应用专用密码」登录。',
+          );
+        }
         await mailApi.accountStartGmailOAuth(targetDemoMode, proxyUrl.trim() || null);
         showToast('Gmail OAuth 2.0 授权成功并已加密保存');
       } else {
@@ -136,20 +184,108 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
             {currentPreset.note}
           </div>
 
-          {provider === 'gmail' ? (
+          {provider === 'gmail' && (
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-black/5 dark:bg-white/8">
+              {[
+                { id: 'oauth2' as const, label: 'OAuth 2.0 一键浏览器授权（推荐）' },
+                { id: 'app_password' as const, label: 'Google 应用专用密码 (16位)' },
+              ].map((mode) => (
+                <button
+                  key={mode.id}
+                  type="button"
+                  onClick={() => {
+                    setGmailAuthMode(mode.id);
+                    setErrorMsg(null);
+                  }}
+                  className={`flex-1 py-1.5 px-2.5 rounded-lg font-medium transition cursor-pointer ${
+                    gmailAuthMode === mode.id
+                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
+                      : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
+                  }`}
+                >
+                  {mode.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {isGmailOAuthFlow ? (
             <div className="space-y-3">
-              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-800/80 border border-black/6 dark:border-white/8 space-y-1.5">
-                <div className="font-medium flex items-center gap-1.5">
-                  <Shield className="w-3.5 h-3.5 text-emerald-500" />
-                  <span>本地回环 PKCE + XOAUTH2 流程</span>
+              <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-800/80 border border-black/6 dark:border-white/8 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-medium flex items-center gap-1.5">
+                    <Shield
+                      className={`w-3.5 h-3.5 ${
+                        settings.gmailClientIdConfigured ? 'text-emerald-500' : 'text-amber-500'
+                      }`}
+                    />
+                    <span>
+                      {settings.gmailClientIdConfigured
+                        ? `本地回环 OAuth 2.0 已就绪 (${settings.gmailClientIdPreview ?? '已配置'})`
+                        : '当前构建未内置 Google OAuth Client ID'}
+                    </span>
+                  </div>
+                  {settings.gmailClientIdConfigured && (
+                    <button
+                      type="button"
+                      onClick={() => setShowOAuthConfig((v) => !v)}
+                      className="inline-flex items-center gap-0.5 text-[11px] text-[#007aff] hover:underline cursor-pointer shrink-0"
+                    >
+                      <span>{showOAuthConfig ? '收起凭据' : '自定义 Client ID'}</span>
+                      <ChevronDown
+                        className={`w-3 h-3 transition-transform ${showOAuthConfig ? 'rotate-180' : ''}`}
+                      />
+                    </button>
+                  )}
                 </div>
-                <p className="text-zinc-500 dark:text-zinc-400">
-                  点击下方授权后将打开系统浏览器完成 Google 登录。Refresh Token 与 Access Token 将直接加密存入系统钥匙串，过期前 5 分钟静默续期。
+
+                <p className="text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                  {settings.gmailClientIdConfigured
+                    ? '点击下方按钮将打开系统浏览器完成 Google 登录，授权您自己的 Gmail 邮箱；Token 将直接加密存入系统钥匙串，过期前 5 分钟静默续期。'
+                    : '为保持开源仓库零私密配置，未内置公共 OAuth Client ID。请填写一次桌面端 Client ID，或直接切换上方「Google 应用专用密码」零配置连接。'}
                 </p>
-                {!settings.gmailClientIdConfigured && (
-                  <p className="text-amber-600 dark:text-amber-400">
-                    提示：当前未检测到预设或自定义 Gmail OAuth Client ID，请先在「设置 → Gmail OAuth2」中填入或配置环境变量。
-                  </p>
+
+                {(!settings.gmailClientIdConfigured || showOAuthConfig) && (
+                  <div className="pt-2 border-t border-black/6 dark:border-white/10 space-y-2.5">
+                    <div>
+                      <label className="flex items-center gap-1 text-zinc-500 mb-1">
+                        <Key className="w-3 h-3" />
+                        <span>Google Desktop OAuth Client ID *</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={gmailClientId}
+                        onChange={(e) => setGmailClientId(e.target.value)}
+                        placeholder="xxxxx.apps.googleusercontent.com"
+                        className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-zinc-500 mb-1">
+                        Client Secret（桌面端应用建议填写，仅加密存入本机钥匙串）
+                      </label>
+                      <input
+                        type="password"
+                        value={gmailClientSecret}
+                        onChange={(e) => setGmailClientSecret(e.target.value)}
+                        placeholder="GOCSPX-..."
+                        className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-zinc-400">
+                        只需填写 Google Cloud「桌面应用」凭据，不绑定个人账号
+                      </span>
+                      <button
+                        type="button"
+                        disabled={savingOAuthClient || !gmailClientId.trim()}
+                        onClick={() => void handleSaveInlineGmailClient()}
+                        className="px-2.5 py-1 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-zinc-900 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer shrink-0"
+                      >
+                        {savingOAuthClient ? '保存中…' : '仅保存至钥匙串'}
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
 
@@ -184,20 +320,30 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="name@163.com"
-                    className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
-                  />
-                </div>
+                    placeholder={
+                    provider === 'gmail' ? 'name@gmail.com' : 'name@163.com'
+                  }
+                  className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                />
               </div>
+            </div>
 
-              <div>
-                <label className="block text-zinc-500 mb-1">客户端授权码 / 应用专用密码 *（写入 Keyring，绝不明文落盘）</label>
-                <input
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="输入 16 位授权码或 Apple 应用专用密码"
+            <div>
+              <label className="block text-zinc-500 mb-1">
+                {provider === 'gmail'
+                  ? 'Google 16 位应用专用密码 *（需开启两步验证，加密写入 Keyring）'
+                  : '客户端授权码 / 应用专用密码 *（写入 Keyring，绝不明文落盘）'}
+              </label>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={
+                  provider === 'gmail'
+                    ? '输入 Google 账号生成的 16 位应用专用密码'
+                    : '输入 16 位授权码或 Apple 应用专用密码'
+                }
                   className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
                 />
               </div>
@@ -318,7 +464,13 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
               ) : (
                 <CheckCircle2 className="w-3.5 h-3.5" />
               )}
-              <span>{provider === 'gmail' ? '打开浏览器发起 OAuth2 授权' : '连接并加密保存'}</span>
+              <span>
+                {isGmailOAuthFlow
+                  ? gmailClientId.trim()
+                    ? '保存凭据并打开浏览器授权'
+                    : '打开浏览器发起 OAuth2 授权'
+                  : '连接并加密保存'}
+              </span>
             </button>
           </div>
         </form>

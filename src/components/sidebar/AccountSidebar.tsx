@@ -34,25 +34,99 @@ const ROLE_ICON: Record<FolderRole, typeof Inbox> = {
   custom: Inbox,
 };
 
-function SyncDot({ status }: { status: AccountSummary['syncStatus'] }) {
+function SyncDot({
+  status,
+  detail,
+}: {
+  status: AccountSummary['syncStatus'];
+  detail?: string | null;
+}) {
   if (status === 'syncing') {
-    return <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse" title="同步中" />;
+    return (
+      <span
+        className="w-2 h-2 rounded-full bg-sky-500 animate-pulse shrink-0"
+        title={detail ?? '同步中'}
+      />
+    );
   }
   if (status === 'online') {
-    return <span className="w-2 h-2 rounded-full bg-emerald-500" title="IMAP IDLE 在线" />;
+    return (
+      <span
+        className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+        title={detail ?? 'IMAP IDLE 在线'}
+      />
+    );
   }
   if (status === 'reconnecting') {
     return (
       <span
-        className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"
-        title="网络波动重连中（凭据保留）"
+        className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"
+        title={detail ?? '网络波动重连中（凭据保留）'}
+      />
+    );
+  }
+  if (status === 'offline') {
+    return (
+      <span
+        className="w-2 h-2 rounded-full bg-zinc-400 dark:bg-zinc-500 ring-2 ring-amber-500/75 shrink-0"
+        title={detail ?? '离线 · 网络不可达，每 15s 心跳检测自动恢复'}
       />
     );
   }
   if (status === 'auth_error') {
-    return <span className="w-2 h-2 rounded-full bg-rose-500" title="需要重新授权" />;
+    return (
+      <span
+        className="w-2 h-2 rounded-full bg-rose-500 shrink-0"
+        title={detail ?? '需要重新授权'}
+      />
+    );
   }
-  return <span className="w-2 h-2 rounded-full bg-zinc-400" title="空闲" />;
+  return (
+    <span
+      className="w-2 h-2 rounded-full bg-zinc-400 shrink-0"
+      title={detail ?? '空闲'}
+    />
+  );
+}
+
+function StatusTag({
+  status,
+  detail,
+}: {
+  status: AccountSummary['syncStatus'];
+  detail?: string | null;
+}) {
+  if (status === 'offline') {
+    return (
+      <span
+        title={detail ?? '离线 · 心跳检测自动恢复中'}
+        className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300"
+      >
+        离线
+      </span>
+    );
+  }
+  if (status === 'reconnecting') {
+    return (
+      <span
+        title={detail ?? '网络重连中'}
+        className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-sky-500/15 text-sky-700 dark:text-sky-300"
+      >
+        重连
+      </span>
+    );
+  }
+  if (status === 'auth_error') {
+    return (
+      <span
+        title={detail ?? '需要重新授权'}
+        className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-rose-500/15 text-rose-700 dark:text-rose-300"
+      >
+        需授权
+      </span>
+    );
+  }
+  return null;
 }
 
 export function AccountSidebar({
@@ -320,7 +394,8 @@ export function AccountSidebar({
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0 ml-1">
-                          <SyncDot status={acc.syncStatus} />
+                          <StatusTag status={acc.syncStatus} detail={acc.statusDetail} />
+                          <SyncDot status={acc.syncStatus} detail={acc.statusDetail} />
                           {acc.unreadCount > 0 && (
                             <span className="px-1.5 py-0.2 rounded-full text-[11px] font-medium bg-black/8 dark:bg-white/12 text-zinc-700 dark:text-zinc-200">
                               {acc.unreadCount}
@@ -376,13 +451,21 @@ export function AccountSidebar({
       </div>
 
       {/* Bottom connection summary */}
-      <div className="px-3 py-2 border-t border-black/6 dark:border-white/8 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
-        <span>
-          在线 {accounts.filter((a) => a.syncStatus === 'online' || a.syncStatus === 'syncing').length}/
-          {accounts.length}
-        </span>
-        <span className="truncate max-w-[120px]">本地密钥库已加密</span>
-      </div>
+      {(() => {
+        const onlineCount = accounts.filter(
+          (a) => a.syncStatus === 'online' || a.syncStatus === 'syncing',
+        ).length;
+        const offlineCount = accounts.filter((a) => a.syncStatus === 'offline').length;
+        return (
+          <div className="px-3 py-2 border-t border-black/6 dark:border-white/8 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-between gap-2">
+            <span className="truncate">
+              在线 {onlineCount}/{accounts.length}
+              {offlineCount > 0 ? ` · ${offlineCount} 离线(心跳)` : ''}
+            </span>
+            <span className="truncate max-w-[110px]">本地密钥库已加密</span>
+          </div>
+        );
+      })()}
     </aside>
   );
 }

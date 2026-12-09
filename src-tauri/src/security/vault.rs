@@ -161,13 +161,24 @@ impl VaultStore for KeyringVault {
         }
         // Fallback to optional build-time or runtime environment variables (no hardcoded secret in repo)
         let env_id = option_env!("OPENMAIL_GMAIL_CLIENT_ID")
-            .map(|s| s.to_string())
-            .or_else(|| std::env::var("OPENMAIL_GMAIL_CLIENT_ID").ok());
-        if let Some(client_id) = env_id.filter(|s| !s.trim().is_empty()) {
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("OPENMAIL_GMAIL_CLIENT_ID")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(client_id) = env_id {
             let client_secret = option_env!("OPENMAIL_GMAIL_CLIENT_SECRET")
-                .map(|s| s.to_string())
-                .or_else(|| std::env::var("OPENMAIL_GMAIL_CLIENT_SECRET").ok())
-                .filter(|s| !s.trim().is_empty());
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("OPENMAIL_GMAIL_CLIENT_SECRET")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
             return Ok(Some(GmailOAuthClientSecret {
                 client_id,
                 client_secret,

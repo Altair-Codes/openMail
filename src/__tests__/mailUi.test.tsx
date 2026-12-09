@@ -2,6 +2,8 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import App from '../App';
 import { ComposeWindow } from '../components/compose/ComposeWindow';
+import { AccountWizardModal } from '../components/modals/AccountWizardModal';
+import { AccountSidebar } from '../components/sidebar/AccountSidebar';
 import { mailApi } from '../services/mailApi';
 import { useMailStore } from '../stores/useMailStore';
 import {
@@ -184,5 +186,85 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     });
     expect(document.documentElement.getAttribute('data-theme-dir')).toBe('to-light');
     expect(document.querySelector('.openmail-theme-veil--to-light')).toBeInTheDocument();
+  });
+
+  it('supports inline Gmail OAuth Client configuration and 16-char App Password fallback in AccountWizardModal', async () => {
+    await useMailStore.getState().init();
+    render(<AccountWizardModal open onClose={() => {}} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Gmail' }));
+    expect(screen.getByText('当前构建未内置 Google OAuth Client ID')).toBeInTheDocument();
+
+    const clientIdInput = screen.getByPlaceholderText('xxxxx.apps.googleusercontent.com');
+    fireEvent.change(clientIdInput, {
+      target: { value: 'demo-desktop-123456.apps.googleusercontent.com' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '仅保存至钥匙串' }));
+
+    await waitFor(() => {
+      expect(useMailStore.getState().settings.gmailClientIdConfigured).toBe(true);
+      expect(screen.getByText(/本地回环 OAuth 2\.0 已就绪/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Google 应用专用密码 (16位)' }));
+    expect(
+      screen.getByPlaceholderText('输入 Google 账号生成的 16 位应用专用密码'),
+    ).toBeInTheDocument();
+  });
+
+  it('renders offline status pill and heartbeat summary in AccountSidebar', () => {
+    useMailStore.setState({
+      accounts: [
+        {
+          id: 'acc-g1',
+          displayName: 'Google Main',
+          email: 'user1@example.com',
+          provider: 'gmail',
+          authType: 'oauth2',
+          imapHost: 'imap.gmail.com',
+          imapPort: 993,
+          smtpHost: 'smtp.gmail.com',
+          smtpPort: 587,
+          proxyUrl: null,
+          autoAppendSent: false,
+          signature: 'Sent from openMail',
+          colorHex: '#4285f4',
+          syncStatus: 'offline',
+          lastSyncAt: null,
+          statusDetail: '离线 · 心跳每 15s 检测恢复',
+          unreadCount: 0,
+        },
+        {
+          id: 'acc-n1',
+          displayName: 'NetEase',
+          email: 'user2@example.com',
+          provider: 'netease163',
+          authType: 'app_password',
+          imapHost: 'imap.163.com',
+          imapPort: 993,
+          smtpHost: 'smtp.163.com',
+          smtpPort: 465,
+          proxyUrl: null,
+          autoAppendSent: true,
+          signature: 'Sent from openMail',
+          colorHex: '#e11d48',
+          syncStatus: 'online',
+          lastSyncAt: 1700000000,
+          statusDetail: 'IMAP IDLE 已保活',
+          unreadCount: 0,
+        },
+      ],
+    });
+
+    render(
+      <AccountSidebar
+        width={260}
+        onOpenAddAccount={() => {}}
+        onSelectAccountSettings={() => {}}
+      />,
+    );
+
+    expect(screen.getByText('离线')).toBeInTheDocument();
+    expect(screen.getByText('在线 1/2 · 1 离线(心跳)')).toBeInTheDocument();
   });
 });

@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -7,7 +7,7 @@ use crate::db::repo::NewAccountRecord;
 use crate::db::search::search_messages_fts;
 use crate::db::Database;
 use crate::mail::imap_client::{discover_and_store_folders, open_imap_session};
-use crate::mail::imap_worker::sync_single_folder;
+use crate::mail::imap_worker::{sync_single_folder, SyncManager};
 use crate::mail::smtp_router::OutboxRouter;
 use crate::models::SendEmailInput;
 use crate::privacy::img_proxy::fetch_remote_image_stripped;
@@ -643,5 +643,188 @@ fn accounts_reorder_persists_sort_order_across_reopen() {
     assert_eq!(ids, vec!["acc-c", "acc-a", "acc-b"]);
 
     drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn offline_account_triggers_heartbeat_and_recovers_online_automatically() {
+    // Acquire an ephemeral free port, then drop it immediately to simulate network/server unreachable
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let dir = temp_test_dir("heartbeat");
+    let bodies_dir = dir.join("bodies");
+    let attachments_dir = dir.join("attachments");
+    std::fs::create_dir_all(&bodies_dir).unwrap();
+    std::fs::create_dir_all(&attachments_dir).unwrap();
+
+    let vault: Arc<dyn VaultStore> = Arc::new(MemoryVault::new());
+    let master = vault.get_or_create_master_key().unwrap();
+    let crypto = FileCrypto::derive_from_master(&master).unwrap();
+    let db = Database::open_encrypted(&dir.join("mail.db"), &master).unwrap();
+
+    let cred_key = vault
+        .save_account_secret(
+            "acc-hb-test",
+            &AccountSecret {
+                password: Some("secret-pass".to_string()),
+                access_token: None,
+                refresh_token: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+
+    db.insert_or_update_account(&NewAccountRecord {
+        id: "acc-hb-test".to_string(),
+        display_name: "Heartbeat Mail".to_string(),
+        email: "hb@example.com".to_string(),
+        provider: "custom".to_string(),
+        auth_type: "app_password".to_string(),
+        credential_key: cred_key,
+        imap_host: "127.0.0.1".to_string(),
+        imap_port: port,
+        smtp_host: "127.0.0.1".to_string(),
+        smtp_port: 1025,
+        proxy_url: None,
+        auto_append_sent: false,
+        signature: "Sig".to_string(),
+        color_hex: "#007aff".to_string(),
+    })
+    .unwrap();
+    db.ensure_default_folders("acc-hb-test").unwrap();
+
+    let sync_mgr = SyncManager::new(
+        db.clone(),
+        vault.clone(),
+        crypto,
+        bodies_dir,
+        attachments_dir,
+        None,
+    )
+    .with_heartbeat_timings(Duration::from_millis(80), Duration::from_millis(200));
+
+    let account = db.get_account("acc-hb-test").unwrap();
+    sync_mgr.start_or_restart_worker(account);
+
+    // Phase 1: Unreachable host must transition account to 'offline'
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut went_offline = false;
+    while Instant::now() < deadline {
+        let cur = db.get_account("acc-hb-test").unwrap();
+        if cur.sync_status == "offline" {
+            went_offline = true;
+            assert!(
+                cur.status_detail.unwrap_or_default().contains("心跳"),
+                "offline detail should explain heartbeat recovery"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(went_offline, "account should enter offline status when host is unreachable");
+
+    // Phase 2: Bring IMAP server back online on the same port; heartbeat must detect & reconnect
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = sock.into_split();
+                let mut reader = BufReader::new(read_half);
+                if write_half
+                    .write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] Mock IMAP Ready\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut idle_tag: Option<String> = None;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if let Some(tag) = idle_tag.take() {
+                        if trimmed.eq_ignore_ascii_case("DONE") {
+                            let _ = write_half
+                                .write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes())
+                                .await;
+                            continue;
+                        }
+                    }
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("*");
+                    let cmd = parts.next().unwrap_or("");
+                    let cmd_upper = cmd.to_ascii_uppercase();
+
+                    if cmd_upper.starts_with("LOGIN ") {
+                        let _ = write_half
+                            .write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes())
+                            .await;
+                    } else if cmd_upper.starts_with("LIST ") {
+                        let _ = write_half
+                            .write_all(b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n")
+                            .await;
+                        let _ = write_half
+                            .write_all(format!("{tag} OK LIST completed\r\n").as_bytes())
+                            .await;
+                    } else if cmd_upper.starts_with("SELECT ") {
+                        let _ = write_half
+                            .write_all(
+                                format!(
+                                    "* 0 EXISTS\r\n* OK [UIDVALIDITY 1001] valid\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else if cmd_upper.starts_with("UID SEARCH") {
+                        let _ = write_half
+                            .write_all(format!("* SEARCH\r\n{tag} OK UID SEARCH completed\r\n").as_bytes())
+                            .await;
+                    } else if cmd_upper.starts_with("IDLE") {
+                        idle_tag = Some(tag.to_string());
+                        let _ = write_half.write_all(b"+ idling\r\n").await;
+                    } else if cmd_upper.starts_with("LOGOUT") {
+                        let _ = write_half
+                            .write_all(format!("* BYE bye\r\n{tag} OK LOGOUT completed\r\n").as_bytes())
+                            .await;
+                        break;
+                    } else {
+                        let _ = write_half
+                            .write_all(format!("{tag} OK\r\n").as_bytes())
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let recover_deadline = Instant::now() + Duration::from_secs(5);
+    let mut recovered_online = false;
+    while Instant::now() < recover_deadline {
+        let cur = db.get_account("acc-hb-test").unwrap();
+        if cur.sync_status == "online" {
+            recovered_online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        recovered_online,
+        "heartbeat must automatically recover offline account to online once network returns"
+    );
+
+    sync_mgr.stop_worker("acc-hb-test");
+    srv.abort();
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

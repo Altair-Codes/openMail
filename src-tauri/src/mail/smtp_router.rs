@@ -63,6 +63,10 @@ impl OutboxRouter {
         let _ = self.wake_tx.send(());
     }
 
+    pub fn wake_sender(&self) -> mpsc::UnboundedSender<()> {
+        self.wake_tx.clone()
+    }
+
     fn emit_result(&self, item: &PendingOutboxRow, status: &str, retry_count: i64, error: Option<&str>) {
         if let Some(app) = &self.app_handle {
             let _ = app.emit(
@@ -94,7 +98,12 @@ impl OutboxRouter {
                     self.emit_result(&item, "sent", item.retry_count, None);
                 }
                 Err(err) => {
-                    let next_retry = item.retry_count + 1;
+                    let is_network = matches!(err, AppError::Network(_));
+                    let next_retry = if is_network {
+                        item.retry_count
+                    } else {
+                        item.retry_count + 1
+                    };
                     let err_str = err.to_string();
                     warn!("Outbox {} delivery failed (try {}): {}", item.id, next_retry, err_str);
                     let _ = self

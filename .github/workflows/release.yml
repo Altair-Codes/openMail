@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag name (e.g. v0.1.1)'
+        required: false
+        default: 'v0.1.1'
 
 permissions:
   contents: write
@@ -50,9 +55,11 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENMAIL_GMAIL_CLIENT_ID: ${{ secrets.OPENMAIL_GMAIL_CLIENT_ID }}
+          OPENMAIL_GMAIL_CLIENT_SECRET: ${{ secrets.OPENMAIL_GMAIL_CLIENT_SECRET }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'openMail ${{ github.ref_name }}'
+          tagName: ${{ github.event.inputs.release_tag || github.ref_name }}
+          releaseName: 'openMail ${{ github.event.inputs.release_tag || github.ref_name }}'
           releaseBody: 'Automated cross-platform desktop release (Windows & macOS).'
           releaseDraft: false
           prerelease: false

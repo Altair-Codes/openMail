@@ -80,6 +80,12 @@ pub fn run() {
             app.manage(img_proxy);
 
             let app_handle = app.handle().clone();
+            let outbox_router = OutboxRouter::spawn(
+                db.clone(),
+                vault.clone(),
+                Some(app_handle.clone()),
+            );
+
             let sync_manager = SyncManager::new(
                 db.clone(),
                 vault.clone(),
@@ -87,13 +93,8 @@ pub fn run() {
                 bodies_dir.clone(),
                 attachments_dir,
                 Some(app_handle.clone()),
-            );
-
-            let outbox_router = OutboxRouter::spawn(
-                db.clone(),
-                vault.clone(),
-                Some(app_handle.clone()),
-            );
+            )
+            .with_outbox_wake(outbox_router.wake_sender());
 
             if let Err(err) = sync_manager.start_all_accounts() {
                 error!("Failed starting background IMAP workers: {err}");

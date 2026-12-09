@@ -101,6 +101,21 @@ pub async fn connect_tcp_with_proxy(
     target_port: u16,
     proxy_url: Option<&str>,
 ) -> AppResult<TcpStream> {
+    connect_tcp_with_proxy_timeout(
+        target_host,
+        target_port,
+        proxy_url,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+pub async fn connect_tcp_with_proxy_timeout(
+    target_host: &str,
+    target_port: u16,
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> AppResult<TcpStream> {
     let connect_fut = async {
         match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
             None => TcpStream::connect((target_host, target_port))
@@ -195,7 +210,7 @@ pub async fn connect_tcp_with_proxy(
         }
     };
 
-    tokio::time::timeout(Duration::from_secs(20), connect_fut)
+    tokio::time::timeout(timeout, connect_fut)
         .await
         .map_err(|_| AppError::Network(format!("连接 {target_host}:{target_port} 超时")))?
 }

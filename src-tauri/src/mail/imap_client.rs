@@ -5,7 +5,7 @@ use futures::TryStreamExt;
 use mail_parser::{Mailbox, MessageParser};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::auth::oauth_gmail::ensure_valid_access_token;
 use crate::db::repo::{NewAttachmentRecord, NewMessageRecord};
@@ -19,6 +19,8 @@ use crate::security::file_crypto::FileCrypto;
 use crate::security::vault::VaultStore;
 
 pub type ImapSession = Session<MailStream>;
+
+const IMAP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct XOAuth2Auth {
     user: String,
@@ -65,11 +67,11 @@ pub async fn open_imap_session(
     };
 
     let mut client = Client::new(stream);
-    let _greeting = client
-        .read_response()
+    let _greeting = tokio::time::timeout(IMAP_HANDSHAKE_TIMEOUT, client.read_response())
         .await
-        .map_err(|e| AppError::MailProtocol(format!("读取 IMAP 问候失败: {e}")))?
-        .ok_or_else(|| AppError::MailProtocol("IMAP 连接意外关闭".to_string()))?;
+        .map_err(|_| AppError::Network("读取 IMAP 问候超时".to_string()))?
+        .map_err(|e| AppError::Network(format!("读取 IMAP 问候失败: {e}")))?
+        .ok_or_else(|| AppError::Network("IMAP 连接意外关闭".to_string()))?;
 
     let mut session = if account.auth_type == "oauth2" {
         let (access_token, _) =
@@ -78,10 +80,10 @@ pub async fn open_imap_session(
             user: account.email.clone(),
             access_token,
         };
-        client
-            .authenticate("XOAUTH2", &auth)
+        tokio::time::timeout(IMAP_HANDSHAKE_TIMEOUT, client.authenticate("XOAUTH2", &auth))
             .await
-            .map_err(|(e, _)| AppError::MailProtocol(format!("IMAP XOAUTH2 登录失败: {e}")))?
+            .map_err(|_| AppError::Network("IMAP XOAUTH2 握手超时".to_string()))?
+            .map_err(|(e, _)| classify_xoauth2_error(&e.to_string()))?
     } else {
         let secret = vault.load_account_secret(&account.id)?;
         let password = secret
@@ -89,37 +91,66 @@ pub async fn open_imap_session(
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::NotFound("账号授权码缺失".to_string()))?;
-        client
-            .login(&account.email, password)
+        tokio::time::timeout(IMAP_HANDSHAKE_TIMEOUT, client.login(&account.email, password))
             .await
+            .map_err(|_| AppError::Network("IMAP 登录超时".to_string()))?
             .map_err(|(e, _)| classify_imap_login_error(&e.to_string()))?
     };
 
     let mut imap_id_sent = false;
     if should_send_imap_id(account) {
         // RFC 2971 IMAP ID required by NetEase 163/126 before SELECT/FETCH
-        session
-            .id([
+        tokio::time::timeout(
+            IMAP_HANDSHAKE_TIMEOUT,
+            session.id([
                 ("name", Some("openMail")),
                 ("version", Some("0.1.0")),
                 ("vendor", Some("openMail")),
-            ])
-            .await
-            .map_err(|e| AppError::MailProtocol(format!("发送 163 IMAP ID 握手失败: {e}")))?;
+            ]),
+        )
+        .await
+        .map_err(|_| AppError::Network("发送 163 IMAP ID 握手超时".to_string()))?
+        .map_err(|e| AppError::MailProtocol(format!("发送 163 IMAP ID 握手失败: {e}")))?;
         imap_id_sent = true;
     }
 
     Ok((session, imap_id_sent))
 }
 
+fn is_transport_failure_msg(low: &str) -> bool {
+    low.contains("timed out")
+        || low.contains("unexpected eof")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
+        || low.contains("connection refused")
+        || low.contains("network")
+        || low.contains("unreachable")
+}
+
+fn classify_xoauth2_error(msg: &str) -> AppError {
+    let low = msg.to_ascii_lowercase();
+    if is_transport_failure_msg(&low) {
+        return AppError::Network(format!("IMAP XOAUTH2 连接中断: {msg}"));
+    }
+    if low.contains("authenticationfailed")
+        || low.contains("invalid credentials")
+        || low.contains("invalid_grant")
+    {
+        AppError::OAuth(format!("AUTH_REJECTED: Gmail XOAUTH2 授权被拒绝 ({msg})"))
+    } else {
+        AppError::MailProtocol(format!("IMAP XOAUTH2 登录失败: {msg}"))
+    }
+}
+
 fn classify_imap_login_error(msg: &str) -> AppError {
     let low = msg.to_ascii_lowercase();
-    if low.contains("unsafe login") {
+    if is_transport_failure_msg(&low) {
+        AppError::Network(format!("IMAP 登录网络中断: {msg}"))
+    } else if low.contains("unsafe login") {
         AppError::MailProtocol("网易服务器返回 Unsafe Login，请确认 IMAP ID 握手及授权码状态".to_string())
     } else if low.contains("authenticationfailed")
         || low.contains("invalid credentials")
         || low.contains("login failed")
-        || low.contains("auth")
     {
         AppError::OAuth(format!("AUTH_REJECTED: 账号或授权码被服务端拒绝 ({msg})"))
     } else {

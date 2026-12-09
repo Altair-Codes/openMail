@@ -53,6 +53,22 @@ export default function App() {
     return () => mq.removeEventListener?.('change', listener);
   }, []);
 
+  // Wake backend IMAP & heartbeat workers immediately when OS network status changes
+  useEffect(() => {
+    const triggerProbe = () => {
+      const state = useMailStore.getState();
+      if (!state.settings.demoMode && state.accounts.length > 0) {
+        void mailApi.accountSyncNow(null, false);
+      }
+    };
+    window.addEventListener('online', triggerProbe);
+    window.addEventListener('offline', triggerProbe);
+    return () => {
+      window.removeEventListener('online', triggerProbe);
+      window.removeEventListener('offline', triggerProbe);
+    };
+  }, []);
+
   // Global mouse drag handlers for three-pane splitters
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {

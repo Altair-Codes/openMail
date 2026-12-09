@@ -104,7 +104,7 @@ pub async fn open_imap_session(
             IMAP_HANDSHAKE_TIMEOUT,
             session.id([
                 ("name", Some("openMail")),
-                ("version", Some("0.1.0")),
+                ("version", Some(env!("CARGO_PKG_VERSION"))),
                 ("vendor", Some("openMail")),
             ]),
         )

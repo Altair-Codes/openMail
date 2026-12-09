@@ -1,0 +1,594 @@
+use async_imap::extensions::idle::IdleResponse;
+use futures::TryStreamExt;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::mail::imap_client::{
+    discover_and_store_folders, open_imap_session, parse_and_store_raw_email, ImapSession,
+    ParseEmailInput,
+};
+use crate::models::{AccountSummary, AuthStatusEventPayload, NewMessagesEventPayload};
+use crate::security::file_crypto::FileCrypto;
+use crate::security::vault::VaultStore;
+
+const INITIAL_SYNC_WINDOW: usize = 500;
+const IDLE_RENEW_SECS: u64 = 24 * 60;
+
+enum BgJoinHandle {
+    Tokio(JoinHandle<()>),
+    Tauri(tauri::async_runtime::JoinHandle<()>),
+}
+
+impl BgJoinHandle {
+    fn abort(&self) {
+        match self {
+            BgJoinHandle::Tokio(h) => h.abort(),
+            BgJoinHandle::Tauri(h) => h.abort(),
+        }
+    }
+}
+
+struct WorkerHandle {
+    cancel_tx: watch::Sender<bool>,
+    sync_now_tx: watch::Sender<u64>,
+    join: BgJoinHandle,
+}
+
+#[derive(Clone)]
+pub struct SyncManager {
+    db: Database,
+    vault: Arc<dyn VaultStore>,
+    file_crypto: FileCrypto,
+    bodies_dir: PathBuf,
+    attachments_dir: PathBuf,
+    app_handle: Option<AppHandle>,
+    workers: Arc<Mutex<HashMap<String, WorkerHandle>>>,
+}
+
+impl SyncManager {
+    pub fn new(
+        db: Database,
+        vault: Arc<dyn VaultStore>,
+        file_crypto: FileCrypto,
+        bodies_dir: PathBuf,
+        attachments_dir: PathBuf,
+        app_handle: Option<AppHandle>,
+    ) -> Self {
+        Self {
+            db,
+            vault,
+            file_crypto,
+            bodies_dir,
+            attachments_dir,
+            app_handle,
+            workers: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn start_all_accounts(&self) -> AppResult<()> {
+        let accounts = self.db.list_accounts()?;
+        for acc in accounts {
+            self.start_or_restart_worker(acc);
+        }
+        Ok(())
+    }
+
+    pub fn start_or_restart_worker(&self, account: AccountSummary) {
+        self.stop_worker(&account.id);
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (sync_now_tx, sync_now_rx) = watch::channel(0u64);
+        let ctx = self.clone();
+        let account_id = account.id.clone();
+
+        let fut = async move {
+            ctx.run_account_loop(account_id, cancel_rx, sync_now_rx).await;
+        };
+        let join = if tokio::runtime::Handle::try_current().is_ok() {
+            BgJoinHandle::Tokio(tokio::spawn(fut))
+        } else {
+            BgJoinHandle::Tauri(tauri::async_runtime::spawn(fut))
+        };
+
+        if let Ok(mut guard) = self.workers.lock() {
+            guard.insert(
+                account.id,
+                WorkerHandle {
+                    cancel_tx,
+                    sync_now_tx,
+                    join,
+                },
+            );
+        }
+    }
+
+    pub fn stop_worker(&self, account_id: &str) {
+        if let Ok(mut guard) = self.workers.lock() {
+            if let Some(handle) = guard.remove(account_id) {
+                let _ = handle.cancel_tx.send(true);
+                handle.join.abort();
+            }
+        }
+    }
+
+    pub fn trigger_sync_now(&self, account_id: Option<&str>) {
+        if let Ok(guard) = self.workers.lock() {
+            for (id, handle) in guard.iter() {
+                if account_id.is_none() || account_id == Some(id.as_str()) {
+                    let next = *handle.sync_now_tx.borrow() + 1;
+                    let _ = handle.sync_now_tx.send(next);
+                }
+            }
+        }
+    }
+
+    fn emit_status(&self, account_id: &str, status: &str, detail: Option<&str>, last_sync: Option<i64>) {
+        let _ = self
+            .db
+            .update_account_sync_status(account_id, status, detail, last_sync);
+        if let Some(app) = &self.app_handle {
+            let _ = app.emit(
+                "auth:status_changed",
+                AuthStatusEventPayload {
+                    account_id: account_id.to_string(),
+                    sync_status: status.to_string(),
+                    detail: detail.map(|s| s.to_string()),
+                },
+            );
+        }
+    }
+
+    fn emit_new_messages(&self, account_id: &str, folder_role: &str, added_count: usize) {
+        if added_count == 0 {
+            return;
+        }
+        if let Some(app) = &self.app_handle {
+            let _ = app.emit(
+                "mail:new_messages",
+                NewMessagesEventPayload {
+                    account_id: account_id.to_string(),
+                    folder_role: folder_role.to_string(),
+                    added_count,
+                },
+            );
+        }
+    }
+
+    async fn run_account_loop(
+        self,
+        account_id: String,
+        mut cancel_rx: watch::Receiver<bool>,
+        mut sync_now_rx: watch::Receiver<u64>,
+    ) {
+        let mut backoff_secs: u64 = 2;
+
+        loop {
+            if *cancel_rx.borrow() {
+                break;
+            }
+
+            let account = match self.db.get_account(&account_id) {
+                Ok(a) => a,
+                Err(_) => break,
+            };
+
+            self.emit_status(&account_id, "syncing", Some("正在连接并增量同步..."), None);
+
+            match self.sync_and_idle_cycle(&account, &mut cancel_rx, &mut sync_now_rx).await {
+                Ok(()) => {
+                    backoff_secs = 2;
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    // Only explicit auth rejection / invalid_grant flags auth_error; NEVER delete credentials!
+                    let is_hard_auth = err_msg.contains("invalid_grant") || err_msg.contains("AUTH_REJECTED");
+                    let status = if is_hard_auth { "auth_error" } else { "reconnecting" };
+                    let detail = if is_hard_auth {
+                        format!("授权需要确认（本地凭据已安全保留）: {err_msg}")
+                    } else {
+                        format!("网络波动，{backoff_secs}s 后指数退避重连（凭据保留）: {err_msg}")
+                    };
+                    warn!("Account {} sync cycle error: {}", account.email, err_msg);
+                    self.emit_status(&account_id, status, Some(&detail), None);
+
+                    let wait = Duration::from_secs(if is_hard_auth { 60 } else { backoff_secs });
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow() { break; }
+                        }
+                        _ = sync_now_rx.changed() => {}
+                    }
+                    backoff_secs = (backoff_secs * 2).min(300);
+                }
+            }
+        }
+    }
+
+    async fn sync_and_idle_cycle(
+        &self,
+        account: &AccountSummary,
+        cancel_rx: &mut watch::Receiver<bool>,
+        sync_now_rx: &mut watch::Receiver<u64>,
+    ) -> AppResult<()> {
+        let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        let folders = discover_and_store_folders(&mut session, &self.db, &account.id).await?;
+
+        let mut inbox_remote = "INBOX".to_string();
+        for (remote, role) in &folders {
+            if role == "inbox" {
+                inbox_remote = remote.clone();
+            }
+            let added = sync_single_folder(
+                &mut session,
+                &self.db,
+                account,
+                remote,
+                role,
+                &self.bodies_dir,
+                &self.file_crypto,
+            )
+            .await?;
+            self.emit_new_messages(&account.id, role, added);
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        self.emit_status(
+            &account.id,
+            "online",
+            Some(if account.proxy_url.is_some() {
+                "IMAP IDLE 已保活 · 独立代理通道"
+            } else {
+                "IMAP IDLE 已保活 · 直连"
+            }),
+            Some(now),
+        );
+
+        // Enter IDLE loop on INBOX
+        session
+            .select(&inbox_remote)
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("选择收件箱失败: {e}")))?;
+
+        loop {
+            if *cancel_rx.borrow() {
+                let _ = session.logout().await;
+                return Ok(());
+            }
+
+            let mut idle = session.idle();
+            idle.init()
+                .await
+                .map_err(|e| AppError::MailProtocol(format!("IMAP IDLE 初始化失败: {e}")))?;
+
+            let (wait_fut, stop_src) = idle.wait_with_timeout(Duration::from_secs(IDLE_RENEW_SECS));
+
+            let idle_outcome = tokio::select! {
+                res = wait_fut => res,
+                _ = cancel_rx.changed() => {
+                    drop(stop_src);
+                    let mut s = idle.done().await.map_err(|e| AppError::MailProtocol(e.to_string()))?;
+                    let _ = s.logout().await;
+                    return Ok(());
+                }
+                _ = sync_now_rx.changed() => {
+                    drop(stop_src);
+                    Ok(IdleResponse::ManualInterrupt)
+                }
+            }
+            .map_err(|e| AppError::MailProtocol(format!("IMAP IDLE 等待异常: {e}")))?;
+
+            session = idle
+                .done()
+                .await
+                .map_err(|e| AppError::MailProtocol(format!("IMAP IDLE 退出失败: {e}")))?;
+
+            match idle_outcome {
+                IdleResponse::NewData(_) | IdleResponse::ManualInterrupt => {
+                    self.emit_status(&account.id, "syncing", Some("正在拉取新邮件..."), None);
+                    for (remote, role) in &folders {
+                        let added = sync_single_folder(
+                            &mut session,
+                            &self.db,
+                            account,
+                            remote,
+                            role,
+                            &self.bodies_dir,
+                            &self.file_crypto,
+                        )
+                        .await?;
+                        self.emit_new_messages(&account.id, role, added);
+                    }
+                    let ts = chrono::Utc::now().timestamp();
+                    self.emit_status(&account.id, "online", Some("IMAP IDLE 已保活"), Some(ts));
+                    session
+                        .select(&inbox_remote)
+                        .await
+                        .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+                }
+                IdleResponse::Timeout => {
+                    session
+                        .noop()
+                        .await
+                        .map_err(|e| AppError::MailProtocol(format!("IMAP NOOP 心跳失败: {e}")))?;
+                    let ts = chrono::Utc::now().timestamp();
+                    self.emit_status(&account.id, "online", Some("IMAP IDLE 心跳正常"), Some(ts));
+                }
+            }
+        }
+    }
+
+    pub async fn sync_flags_to_remote(
+        &self,
+        account: &AccountSummary,
+        folder_role: &str,
+        uid: i64,
+        unread: Option<bool>,
+        flagged: Option<bool>,
+    ) -> AppResult<()> {
+        let remote_name = self
+            .db
+            .get_folder_remote_name(&account.id, folder_role)?
+            .unwrap_or_else(|| "INBOX".to_string());
+        let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        session
+            .select(&remote_name)
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+
+        if let Some(is_unread) = unread {
+            let cmd = if is_unread { "-FLAGS.SILENT (\\Seen)" } else { "+FLAGS.SILENT (\\Seen)" };
+            let s = session
+                .uid_store(uid.to_string(), cmd)
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+            let _: Vec<_> = s.try_collect().await.map_err(|e| AppError::MailProtocol(e.to_string()))?;
+        }
+        if let Some(is_flagged) = flagged {
+            let cmd = if is_flagged { "+FLAGS.SILENT (\\Flagged)" } else { "-FLAGS.SILENT (\\Flagged)" };
+            let s = session
+                .uid_store(uid.to_string(), cmd)
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+            let _: Vec<_> = s.try_collect().await.map_err(|e| AppError::MailProtocol(e.to_string()))?;
+        }
+        let _ = session.logout().await;
+        Ok(())
+    }
+
+    pub async fn move_remote_message(
+        &self,
+        account: &AccountSummary,
+        from_role: &str,
+        uid: i64,
+        to_role: &str,
+    ) -> AppResult<()> {
+        let from_remote = self
+            .db
+            .get_folder_remote_name(&account.id, from_role)?
+            .unwrap_or_else(|| "INBOX".to_string());
+        let to_remote = self
+            .db
+            .get_folder_remote_name(&account.id, to_role)?
+            .unwrap_or_else(|| match to_role {
+                "trash" => "Trash".to_string(),
+                "archive" => "Archive".to_string(),
+                "junk" => "Junk".to_string(),
+                _ => "INBOX".to_string(),
+            });
+
+        let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        session
+            .select(&from_remote)
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+
+        if session.uid_mv(uid.to_string(), &to_remote).await.is_err() {
+            session
+                .uid_copy(uid.to_string(), &to_remote)
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+            let s = session
+                .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+            let _: Vec<_> = s.try_collect().await.map_err(|e| AppError::MailProtocol(e.to_string()))?;
+            let exp = session
+                .expunge()
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+            let _: Vec<_> = exp.try_collect().await.map_err(|e| AppError::MailProtocol(e.to_string()))?;
+        }
+        let _ = session.logout().await;
+        Ok(())
+    }
+
+    pub async fn fetch_and_cache_attachment(
+        &self,
+        attachment_id: &str,
+    ) -> AppResult<PathBuf> {
+        let (meta, folder_role, uid, existing_path) = self.db.get_attachment_info(attachment_id)?;
+        if let Some(p) = existing_path {
+            let pb = PathBuf::from(&p);
+            if pb.exists() {
+                return Ok(pb);
+            }
+        }
+
+        let account = self.db.get_account(&meta.account_id)?;
+        let remote_name = self
+            .db
+            .get_folder_remote_name(&account.id, &folder_role)?
+            .unwrap_or_else(|| "INBOX".to_string());
+        let (mut session, _) = open_imap_session(&account, &self.vault).await?;
+        session
+            .select(&remote_name)
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+
+        let stream = session
+            .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+        let fetches: Vec<_> = stream
+            .try_collect()
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+        let _ = session.logout().await;
+
+        let raw = fetches
+            .first()
+            .and_then(|f| f.body())
+            .ok_or_else(|| AppError::NotFound("无法拉取邮件原始内容".to_string()))?;
+
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw)
+            .ok_or_else(|| AppError::MailProtocol("解析邮件附件失败".to_string()))?;
+        let part_idx: usize = meta.part_id.parse().unwrap_or(0);
+        let part = parsed
+            .attachments()
+            .nth(part_idx)
+            .ok_or_else(|| AppError::NotFound("未找到目标附件分片".to_string()))?;
+
+        let safe_name = format!(
+            "{}_{}",
+            meta.id.replace(':', "_"),
+            meta.filename.replace(['/', '\\', ':'], "_")
+        );
+        let enc_path = self
+            .attachments_dir
+            .join(&account.id)
+            .join(format!("{safe_name}.enc"));
+        let payload = part.decoded();
+        self.file_crypto.write_encrypted_file(&enc_path, payload.as_ref())?;
+        self.db
+            .set_attachment_cache_path(attachment_id, &enc_path.to_string_lossy())?;
+
+        // Export decrypted copy into Downloads for user opening
+        let download_dir = dirs_download_fallback().join("MacMail Attachments");
+        std::fs::create_dir_all(&download_dir)?;
+        let out_path = download_dir.join(meta.filename.replace(['/', '\\'], "_"));
+        std::fs::write(&out_path, payload.as_ref())?;
+        Ok(out_path)
+    }
+}
+
+fn dirs_download_fallback() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Downloads")
+}
+
+/// Core UIDVALIDITY + sliding-window incremental sync shared with integration tests.
+pub async fn sync_single_folder(
+    session: &mut ImapSession,
+    db: &Database,
+    account: &AccountSummary,
+    remote_name: &str,
+    folder_role: &str,
+    bodies_dir: &PathBuf,
+    file_crypto: &FileCrypto,
+) -> AppResult<usize> {
+    let mailbox = session
+        .select(remote_name)
+        .await
+        .map_err(|e| AppError::MailProtocol(format!("SELECT {remote_name} 失败: {e}")))?;
+
+    let (stored_validity, mut max_uid) = db.get_folder_uid_state(&account.id, folder_role)?;
+    if let Some(remote_validity) = mailbox.uid_validity {
+        let rv = remote_validity as i64;
+        if let Some(sv) = stored_validity {
+            if sv != rv {
+                info!(
+                    "UIDVALIDITY changed on {}:{} ({} -> {}), clearing stale folder cache",
+                    account.email, remote_name, sv, rv
+                );
+                db.clear_folder_messages(&account.id, folder_role)?;
+                max_uid = 0;
+            }
+        }
+        db.set_folder_uid_validity(&account.id, folder_role, rv)?;
+    }
+
+    let search_query = if max_uid == 0 {
+        "ALL".to_string()
+    } else {
+        format!("UID {}:*", max_uid + 1)
+    };
+    let uids_set = session
+        .uid_search(&search_query)
+        .await
+        .map_err(|e| AppError::MailProtocol(format!("UID SEARCH 失败: {e}")))?;
+
+    let mut uids: Vec<u32> = uids_set
+        .into_iter()
+        .filter(|&u| (u as i64) > max_uid)
+        .collect();
+    uids.sort_unstable();
+
+    if uids.is_empty() {
+        return Ok(0);
+    }
+
+    // Sliding window cap on initial sync for instant startup across 6-10+ accounts
+    if max_uid == 0 && uids.len() > INITIAL_SYNC_WINDOW {
+        uids = uids.split_off(uids.len() - INITIAL_SYNC_WINDOW);
+    }
+
+    let mut added = 0usize;
+    for chunk in uids.chunks(25) {
+        let uid_list = chunk
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let fetch_stream = session
+            .uid_fetch(&uid_list, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("UID FETCH 失败: {e}")))?;
+
+        let fetches: Vec<_> = fetch_stream
+            .try_collect()
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("读取 FETCH 流失败: {e}")))?;
+
+        for fetch in fetches {
+            let Some(uid) = fetch.uid else { continue };
+            let Some(raw_body) = fetch.body() else { continue };
+            let flags: Vec<_> = fetch.flags().collect();
+            let internal_ts = fetch.internal_date().map(|dt| dt.timestamp());
+
+            match parse_and_store_raw_email(ParseEmailInput {
+                account_id: &account.id,
+                folder_role,
+                uid: uid as i64,
+                flags: &flags,
+                internal_ts,
+                raw_bytes: raw_body,
+                bodies_dir,
+                file_crypto,
+            }) {
+                Ok(record) => {
+                    if db.upsert_message(&record)? {
+                        added += 1;
+                    }
+                }
+                Err(err) => {
+                    warn!("Skipping malformed email UID {} on {}: {}", uid, account.email, err);
+                }
+            }
+        }
+    }
+
+    Ok(added)
+}

@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light dark;
+  --mac-accent: #007aff;
+  --mac-sidebar-light: rgba(242, 243, 246, 0.72);
+  --mac-sidebar-dark: rgba(28, 30, 34, 0.76);
+  --mac-surface-light: rgba(255, 255, 255, 0.94);
+  --mac-surface-dark: rgba(30, 32, 36, 0.96);
+  --mac-border-light: rgba(15, 23, 42, 0.08);
+  --mac-border-dark: rgba(255, 255, 255, 0.08);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mac-sidebar-glass {
+  background: var(--mac-sidebar-light);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+}
+
+.dark .mac-sidebar-glass {
+  background: var(--mac-sidebar-dark);
+}
+
+.mac-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.mac-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mac-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(120, 125, 135, 0.28);
+  border-radius: 9999px;
+}
+
+.mac-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 125, 135, 0.48);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

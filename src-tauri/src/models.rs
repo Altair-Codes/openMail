@@ -1,0 +1,242 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSummary {
+    pub id: String,
+    pub display_name: String,
+    pub email: String,
+    pub provider: String,
+    pub auth_type: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub proxy_url: Option<String>,
+    pub auto_append_sent: bool,
+    pub signature: String,
+    pub color_hex: String,
+    pub sync_status: String,
+    pub last_sync_at: Option<i64>,
+    pub unread_count: i64,
+    pub status_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderSummary {
+    pub id: String,
+    pub account_id: String,
+    pub remote_name: String,
+    pub display_name: String,
+    pub role: String,
+    pub unread_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailParticipant {
+    pub name: Option<String>,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentMeta {
+    pub id: String,
+    pub message_id: String,
+    pub account_id: String,
+    pub part_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub content_id: Option<String>,
+    pub is_inline: bool,
+    pub is_cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageSummary {
+    pub id: String,
+    pub account_id: String,
+    pub folder_role: String,
+    pub uid: i64,
+    pub message_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub category: String,
+    pub sender_name: Option<String>,
+    pub sender_email: String,
+    pub recipients: Vec<EmailParticipant>,
+    pub subject: String,
+    pub snippet: String,
+    pub received_at: i64,
+    pub is_unread: bool,
+    pub is_flagged: bool,
+    pub has_attachments: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageDetail {
+    pub id: String,
+    pub account_id: String,
+    pub folder_role: String,
+    pub uid: i64,
+    pub message_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub category: String,
+    pub sender_name: Option<String>,
+    pub sender_email: String,
+    pub recipients: Vec<EmailParticipant>,
+    pub subject: String,
+    pub snippet: String,
+    pub received_at: i64,
+    pub is_unread: bool,
+    pub is_flagged: bool,
+    pub has_attachments: bool,
+    pub body_text: String,
+    pub body_html: String,
+    pub attachments: Vec<AttachmentMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageListQuery {
+    pub account_id: Option<String>,
+    pub folder_role: String,
+    pub category: String,
+    pub unread_only: bool,
+    pub flagged_only: bool,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PagedMessages {
+    pub items: Vec<MessageSummary>,
+    pub total: i64,
+    pub category_counts: HashMap<String, i64>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPasswordAccountInput {
+    pub display_name: String,
+    pub email: String,
+    pub provider: String,
+    pub password: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub proxy_url: Option<String>,
+    pub auto_append_sent: bool,
+    pub signature: String,
+    pub color_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeAttachmentInput {
+    pub filename: String,
+    pub mime_type: String,
+    pub path: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendEmailInput {
+    pub account_id: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body_html: String,
+    pub attachments: Vec<ComposeAttachmentInput>,
+    pub in_reply_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthReport {
+    pub account_id: String,
+    pub ok: bool,
+    pub imap_ok: bool,
+    pub smtp_ok: bool,
+    pub imap_latency_ms: Option<u64>,
+    pub smtp_latency_ms: Option<u64>,
+    pub imap_id_sent: bool,
+    pub folders_detected: Vec<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxItem {
+    pub id: String,
+    pub account_id: String,
+    pub to: Vec<String>,
+    pub subject: String,
+    pub status: String,
+    pub retry_count: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub theme: String,
+    pub sidebar_width: i32,
+    pub list_width: i32,
+    pub minimize_to_tray_on_close: bool,
+    pub preview_win11_controls: bool,
+    pub demo_mode: bool,
+    pub gmail_client_id_configured: bool,
+    pub gmail_client_id_preview: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: "system".to_string(),
+            sidebar_width: 244,
+            list_width: 356,
+            minimize_to_tray_on_close: true,
+            preview_win11_controls: false,
+            demo_mode: false,
+            gmail_client_id_configured: false,
+            gmail_client_id_preview: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewMessagesEventPayload {
+    pub account_id: String,
+    pub folder_role: String,
+    pub added_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatusEventPayload {
+    pub account_id: String,
+    pub sync_status: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxDeliveryEventPayload {
+    pub outbox_id: String,
+    pub account_id: String,
+    pub status: String,
+    pub retry_count: i64,
+    pub error: Option<String>,
+}

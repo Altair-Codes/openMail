@@ -1,0 +1,52 @@
+[package]
+name = "openmail"
+version = "0.1.0"
+description = "MacMail - Cross-platform multi-account email client with Win11 Mica & macOS Sequoia Mail aesthetics"
+authors = ["OpenMail"]
+edition = "2021"
+
+[lib]
+name = "openmail_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-plugin-opener = "2"
+window-vibrancy = "0.8"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+tokio-rustls = "0.26"
+webpki-roots = "1.0"
+rustls-pki-types = "1"
+tokio-socks = "0.5"
+
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
+zeroize = { version = "1.8", features = ["derive"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+hex = "0.4"
+base64 = "0.22"
+url = "2.5"
+percent-encoding = "2"
+
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+mail-parser = { version = "1.0", features = ["full_encoding"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+oauth2 = "5.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json"] }
+encoding_rs = "0.8"

@@ -1,0 +1,321 @@
+import { useState } from 'react';
+import {
+  Archive,
+  ChevronDown,
+  ChevronRight,
+  FileEdit,
+  Flag,
+  Inbox,
+  MailCheck,
+  Plus,
+  Send,
+  ShieldAlert,
+  Trash2,
+} from 'lucide-react';
+import { useMailStore } from '../../stores/useMailStore';
+import type { AccountSummary, FolderRole } from '../../types/mail';
+
+interface AccountSidebarProps {
+  width: number;
+  onOpenAddAccount: () => void;
+  onSelectAccountSettings: (account: AccountSummary) => void;
+}
+
+const ROLE_ICON: Record<FolderRole, typeof Inbox> = {
+  inbox: Inbox,
+  sent: Send,
+  drafts: FileEdit,
+  archive: Archive,
+  junk: ShieldAlert,
+  trash: Trash2,
+  custom: Inbox,
+};
+
+function SyncDot({ status }: { status: AccountSummary['syncStatus'] }) {
+  if (status === 'syncing') {
+    return <span className="w-2 h-2 rounded-full bg-sky-500 animate-pulse" title="同步中" />;
+  }
+  if (status === 'online') {
+    return <span className="w-2 h-2 rounded-full bg-emerald-500" title="IMAP IDLE 在线" />;
+  }
+  if (status === 'reconnecting') {
+    return (
+      <span
+        className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"
+        title="网络波动重连中（凭据保留）"
+      />
+    );
+  }
+  if (status === 'auth_error') {
+    return <span className="w-2 h-2 rounded-full bg-rose-500" title="需要重新授权" />;
+  }
+  return <span className="w-2 h-2 rounded-full bg-zinc-400" title="空闲" />;
+}
+
+export function AccountSidebar({
+  width,
+  onOpenAddAccount,
+  onSelectAccountSettings,
+}: AccountSidebarProps) {
+  const {
+    accounts,
+    folders,
+    selectedAccountId,
+    selectedFolderRole,
+    flaggedOnly,
+    selectScope,
+  } = useMailStore();
+
+  const [expandedAccounts, setExpandedAccounts] = useState<Record<string, boolean>>({});
+
+  const totalUnread = accounts.reduce((sum, acc) => sum + acc.unreadCount, 0);
+
+  const toggleExpand = (id: string) => {
+    setExpandedAccounts((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const navItemClass = (active: boolean) =>
+    `w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[13px] transition cursor-pointer ${
+      active
+        ? 'bg-[#007aff] text-white font-medium shadow-xs'
+        : 'text-zinc-700 dark:text-zinc-200 hover:bg-black/6 dark:hover:bg-white/8'
+    }`;
+
+  return (
+    <aside
+      style={{ width }}
+      className="mac-sidebar-glass shrink-0 h-full flex flex-col border-r border-black/8 dark:border-white/10 select-none overflow-hidden"
+    >
+      <div className="flex-1 overflow-y-auto mac-scrollbar px-2.5 py-3 space-y-5">
+        {/* Favorites / Unified */}
+        <section>
+          <div className="px-2.5 pb-1.5 text-[11px] font-semibold tracking-wider uppercase text-zinc-500 dark:text-zinc-400">
+            个人收藏
+          </div>
+          <div className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => void selectScope(null, 'inbox')}
+              className={navItemClass(
+                selectedAccountId === null && selectedFolderRole === 'inbox' && !flaggedOnly,
+              )}
+            >
+              <span className="flex items-center gap-2 truncate">
+                <Inbox className="w-4 h-4 shrink-0" />
+                <span className="truncate">所有收件箱</span>
+              </span>
+              {totalUnread > 0 && (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[11px] font-medium ${
+                    selectedAccountId === null && selectedFolderRole === 'inbox' && !flaggedOnly
+                      ? 'bg-white/25 text-white'
+                      : 'bg-black/8 dark:bg-white/12 text-zinc-700 dark:text-zinc-200'
+                  }`}
+                >
+                  {totalUnread}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void selectScope(null, 'inbox', { flaggedOnly: true })}
+              className={navItemClass(selectedAccountId === null && flaggedOnly)}
+            >
+              <span className="flex items-center gap-2 truncate">
+                <Flag className="w-4 h-4 shrink-0" />
+                <span className="truncate">已加星标</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void selectScope(null, 'sent')}
+              className={navItemClass(selectedAccountId === null && selectedFolderRole === 'sent')}
+            >
+              <span className="flex items-center gap-2 truncate">
+                <Send className="w-4 h-4 shrink-0" />
+                <span className="truncate">所有已发送</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void selectScope(null, 'drafts')}
+              className={navItemClass(selectedAccountId === null && selectedFolderRole === 'drafts')}
+            >
+              <span className="flex items-center gap-2 truncate">
+                <FileEdit className="w-4 h-4 shrink-0" />
+                <span className="truncate">草稿箱</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void selectScope(null, 'archive')}
+              className={navItemClass(
+                selectedAccountId === null && selectedFolderRole === 'archive',
+              )}
+            >
+              <span className="flex items-center gap-2 truncate">
+                <Archive className="w-4 h-4 shrink-0" />
+                <span className="truncate">归档</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void selectScope(null, 'trash')}
+              className={navItemClass(selectedAccountId === null && selectedFolderRole === 'trash')}
+            >
+              <span className="flex items-center gap-2 truncate">
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <span className="truncate">废纸篓</span>
+              </span>
+            </button>
+          </div>
+        </section>
+
+        {/* Accounts Section */}
+        <section>
+          <div className="px-2.5 pb-1.5 flex items-center justify-between">
+            <span className="text-[11px] font-semibold tracking-wider uppercase text-zinc-500 dark:text-zinc-400">
+              邮箱账号 ({accounts.length})
+            </span>
+            <button
+              type="button"
+              onClick={onOpenAddAccount}
+              title="添加邮箱账号"
+              className="p-1 rounded-md hover:bg-black/8 dark:hover:bg-white/10 text-zinc-500 dark:text-zinc-300 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="space-y-1">
+            {accounts.length === 0 && (
+              <div className="mx-1 p-3 rounded-xl border border-dashed border-black/15 dark:border-white/15 bg-white/40 dark:bg-white/5 text-center space-y-2">
+                <p className="text-xs text-zinc-600 dark:text-zinc-300">尚未添加任何邮箱</p>
+                <button
+                  type="button"
+                  onClick={onOpenAddAccount}
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-[#007aff] hover:bg-[#0066d6] text-white text-xs font-medium transition cursor-pointer"
+                >
+                  + 添加邮箱账号
+                </button>
+              </div>
+            )}
+            {accounts.map((acc) => {
+              const isExpanded = expandedAccounts[acc.id] ?? false;
+              const isInboxSelected =
+                selectedAccountId === acc.id &&
+                selectedFolderRole === 'inbox' &&
+                !flaggedOnly;
+              const accountFolders = folders.filter((f) => f.accountId === acc.id);
+
+              return (
+                <div key={acc.id} className="space-y-0.5">
+                  <div
+                    className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg transition ${
+                      isInboxSelected
+                        ? 'bg-[#007aff]/14 dark:bg-[#007aff]/25 text-[#007aff] dark:text-sky-300'
+                        : 'hover:bg-black/6 dark:hover:bg-white/8 text-zinc-700 dark:text-zinc-200'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleExpand(acc.id)}
+                      className="p-0.5 rounded hover:bg-black/8 dark:hover:bg-white/10 text-zinc-400 cursor-pointer"
+                      aria-label="展开文件夹"
+                    >
+                      {isExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void selectScope(acc.id, 'inbox')}
+                      className="flex-1 min-w-0 flex items-center justify-between text-left cursor-pointer"
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: acc.colorHex }}
+                        />
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-medium truncate leading-tight">
+                            {acc.displayName}
+                          </div>
+                          <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                            {acc.email}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0 ml-1">
+                        <SyncDot status={acc.syncStatus} />
+                        {acc.unreadCount > 0 && (
+                          <span className="px-1.5 py-0.2 rounded-full text-[11px] font-medium bg-black/8 dark:bg-white/12 text-zinc-700 dark:text-zinc-200">
+                            {acc.unreadCount}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onSelectAccountSettings(acc)}
+                      title={acc.statusDetail ?? '账号配置与代理'}
+                      className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-black/8 dark:hover:bg-white/10 text-zinc-400 transition cursor-pointer"
+                    >
+                      <MailCheck className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="pl-6 space-y-0.5">
+                      {accountFolders.map((folder) => {
+                        const Icon = ROLE_ICON[folder.role] ?? Inbox;
+                        const active =
+                          selectedAccountId === acc.id &&
+                          selectedFolderRole === folder.role &&
+                          !flaggedOnly;
+                        return (
+                          <button
+                            key={folder.id}
+                            type="button"
+                            onClick={() => void selectScope(acc.id, folder.role)}
+                            className={navItemClass(active)}
+                          >
+                            <span className="flex items-center gap-2 truncate">
+                              <Icon className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate">{folder.displayName}</span>
+                            </span>
+                            {folder.unreadCount > 0 && (
+                              <span className="text-[11px] opacity-80">{folder.unreadCount}</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+
+      {/* Bottom connection summary */}
+      <div className="px-3 py-2 border-t border-black/6 dark:border-white/8 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
+        <span>
+          在线 {accounts.filter((a) => a.syncStatus === 'online' || a.syncStatus === 'syncing').length}/
+          {accounts.length}
+        </span>
+        <span className="truncate max-w-[120px]">本地密钥库已加密</span>
+      </div>
+    </aside>
+  );
+}

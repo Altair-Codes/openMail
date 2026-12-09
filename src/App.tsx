@@ -1,0 +1,197 @@
+import { useEffect, useRef, useState } from 'react';
+import { TitleBar } from './components/layout/TitleBar';
+import { MessageListPane } from './components/list/MessageListPane';
+import { AccountWizardModal } from './components/modals/AccountWizardModal';
+import { SettingsModal } from './components/modals/SettingsModal';
+import { MessageReaderPane } from './components/reader/MessageReaderPane';
+import { AccountSidebar } from './components/sidebar/AccountSidebar';
+import { mailApi } from './services/mailApi';
+import { applyThemeClass, useMailStore } from './stores/useMailStore';
+import type { AccountSummary } from './types/mail';
+
+export default function App() {
+  const {
+    settings,
+    messages,
+    searchResults,
+    selectedMessageId,
+    toast,
+    init,
+    selectMessage,
+    setPaneWidths,
+    syncNow,
+  } = useMailStore();
+
+  const [dragSidebarWidth, setDragSidebarWidth] = useState<number | null>(null);
+  const [dragListWidth, setDragListWidth] = useState<number | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTargetAcc, setSettingsTargetAcc] = useState<AccountSummary | null>(null);
+
+  const draggingRef = useRef<{
+    type: 'sidebar' | 'list';
+    startX: number;
+    startWidth: number;
+  } | null>(null);
+
+  useEffect(() => {
+    void init();
+  }, [init]);
+
+  // Listen to OS theme preference changes when theme === 'system'
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!mq) return;
+    const listener = () => {
+      if (useMailStore.getState().settings.theme === 'system') {
+        applyThemeClass('system');
+      }
+    };
+    mq.addEventListener?.('change', listener);
+    return () => mq.removeEventListener?.('change', listener);
+  }, []);
+
+  // Global mouse drag handlers for three-pane splitters
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const drag = draggingRef.current;
+      if (!drag) return;
+      const delta = e.clientX - drag.startX;
+      if (drag.type === 'sidebar') {
+        setDragSidebarWidth(Math.max(180, Math.min(340, drag.startWidth + delta)));
+      } else {
+        setDragListWidth(Math.max(260, Math.min(520, drag.startWidth + delta)));
+      }
+    };
+
+    const onPointerUp = () => {
+      const drag = draggingRef.current;
+      if (!drag) return;
+      draggingRef.current = null;
+      const finalSidebar = dragSidebarWidth ?? useMailStore.getState().settings.sidebarWidth;
+      const finalList = dragListWidth ?? useMailStore.getState().settings.listWidth;
+      setDragSidebarWidth(null);
+      setDragListWidth(null);
+      setPaneWidths(finalSidebar, finalList);
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [dragSidebarWidth, dragListWidth, setPaneWidths]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        void mailApi.windowOpenCompose('new', null, useMailStore.getState().selectedAccountId);
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        void syncNow(useMailStore.getState().selectedAccountId);
+        return;
+      }
+
+      const list = searchResults ?? messages;
+      if (list.length === 0) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const idx = list.findIndex((m) => m.id === selectedMessageId);
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? Math.min(list.length - 1, idx + 1)
+            : Math.max(0, idx <= 0 ? 0 : idx - 1);
+        const target = list[nextIdx];
+        if (target) void selectMessage(target.id);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [messages, searchResults, selectedMessageId, selectMessage, syncNow]);
+
+  const effectiveSidebarWidth = dragSidebarWidth ?? settings.sidebarWidth;
+  const effectiveListWidth = dragListWidth ?? settings.listWidth;
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-transparent text-zinc-900 dark:text-zinc-100 rounded-none">
+      <TitleBar
+        onOpenSettings={() => {
+          setSettingsTargetAcc(null);
+          setSettingsOpen(true);
+        }}
+        onOpenAddAccount={() => setWizardOpen(true)}
+      />
+
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        <AccountSidebar
+          width={effectiveSidebarWidth}
+          onOpenAddAccount={() => setWizardOpen(true)}
+          onSelectAccountSettings={(acc) => {
+            setSettingsTargetAcc(acc);
+            setSettingsOpen(true);
+          }}
+        />
+
+        {/* Splitter 1 */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整侧边栏宽度"
+          onPointerDown={(e) => {
+            draggingRef.current = {
+              type: 'sidebar',
+              startX: e.clientX,
+              startWidth: effectiveSidebarWidth,
+            };
+          }}
+          className="w-1 shrink-0 cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors z-10 bg-transparent"
+        />
+
+        <MessageListPane width={effectiveListWidth} />
+
+        {/* Splitter 2 */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整邮件列表宽度"
+          onPointerDown={(e) => {
+            draggingRef.current = {
+              type: 'list',
+              startX: e.clientX,
+              startWidth: effectiveListWidth,
+            };
+          }}
+          className="w-1 shrink-0 cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors z-10 bg-transparent"
+        />
+
+        <MessageReaderPane
+          onOpenAddAccount={() => setWizardOpen(true)}
+          onEnableDemo={() => void useMailStore.getState().setDemoMode(true)}
+        />
+      </div>
+
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-xl bg-zinc-900/90 dark:bg-zinc-800/95 text-white text-xs shadow-lg border border-white/10 backdrop-blur-md">
+          {toast}
+        </div>
+      )}
+
+      <AccountWizardModal open={wizardOpen} onClose={() => setWizardOpen(false)} />
+      <SettingsModal
+        open={settingsOpen}
+        initialAccount={settingsTargetAcc}
+        onClose={() => setSettingsOpen(false)}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,335 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
+
+use crate::auth::oauth_gmail::run_gmail_loopback_pkce;
+use crate::db::repo::NewAccountRecord;
+use crate::db::search::search_messages_fts;
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::mail::imap_client::test_account_health;
+use crate::mail::imap_worker::SyncManager;
+use crate::mail::smtp_router::OutboxRouter;
+use crate::models::{
+    AccountSummary, AppPasswordAccountInput, AppSettings, FolderSummary, HealthReport,
+    MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages, SendEmailInput,
+};
+use crate::platform::window::open_compose_window;
+use crate::security::file_crypto::FileCrypto;
+use crate::security::vault::{AccountSecret, GmailOAuthClientSecret, VaultStore};
+
+pub struct AppState {
+    pub db: Database,
+    pub vault: Arc<dyn VaultStore>,
+    pub file_crypto: FileCrypto,
+    pub sync_manager: SyncManager,
+    pub outbox_router: OutboxRouter,
+    pub bodies_dir: PathBuf,
+}
+
+#[tauri::command]
+pub async fn settings_get(state: State<'_, AppState>) -> AppResult<AppSettings> {
+    let mut settings = state.db.load_app_settings()?;
+    if let Ok(Some(client)) = state.vault.load_gmail_oauth_client() {
+        settings.gmail_client_id_configured = !client.client_id.trim().is_empty();
+        settings.gmail_client_id_preview = Some(
+            client
+                .client_id
+                .chars()
+                .take(14)
+                .collect::<String>()
+                + "...",
+        );
+    }
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn settings_update(
+    state: State<'_, AppState>,
+    mut settings: AppSettings,
+) -> AppResult<AppSettings> {
+    settings.sidebar_width = settings.sidebar_width.clamp(180, 340);
+    settings.list_width = settings.list_width.clamp(260, 520);
+    state.db.save_app_settings(&settings)?;
+    settings_get(state).await
+}
+
+#[tauri::command]
+pub async fn settings_set_gmail_oauth_client(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_secret: String,
+) -> AppResult<AppSettings> {
+    if client_id.trim().is_empty() {
+        return Err(AppError::InvalidInput("Google OAuth Client ID 不能为空".to_string()));
+    }
+    state.vault.save_gmail_oauth_client(&GmailOAuthClientSecret {
+        client_id: client_id.trim().to_string(),
+        client_secret: if client_secret.trim().is_empty() {
+            None
+        } else {
+            Some(client_secret.trim().to_string())
+        },
+    })?;
+    settings_get(state).await
+}
+
+#[tauri::command]
+pub async fn accounts_list(state: State<'_, AppState>) -> AppResult<Vec<AccountSummary>> {
+    state.db.list_accounts()
+}
+
+#[tauri::command]
+pub async fn folders_list(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> AppResult<Vec<FolderSummary>> {
+    state.db.list_folders(account_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn account_add_app_password(
+    state: State<'_, AppState>,
+    payload: AppPasswordAccountInput,
+) -> AppResult<AccountSummary> {
+    if payload.email.trim().is_empty() || payload.password.trim().is_empty() {
+        return Err(AppError::InvalidInput("邮箱与授权码不能为空".to_string()));
+    }
+
+    let account_id = state
+        .db
+        .get_account_by_email(payload.email.trim())?
+        .map(|a| a.id)
+        .unwrap_or_else(|| format!("acc-{}", uuid::Uuid::new_v4().simple()));
+
+    let cred_key = state.vault.save_account_secret(
+        &account_id,
+        &AccountSecret {
+            password: Some(payload.password),
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+        },
+    )?;
+
+    state.db.insert_or_update_account(&NewAccountRecord {
+        id: account_id.clone(),
+        display_name: payload.display_name.trim().to_string(),
+        email: payload.email.trim().to_string(),
+        provider: payload.provider,
+        auth_type: "app_password".to_string(),
+        credential_key: cred_key,
+        imap_host: payload.imap_host.trim().to_string(),
+        imap_port: payload.imap_port,
+        smtp_host: payload.smtp_host.trim().to_string(),
+        smtp_port: payload.smtp_port,
+        proxy_url: payload.proxy_url.filter(|s| !s.trim().is_empty()),
+        auto_append_sent: payload.auto_append_sent,
+        signature: payload.signature,
+        color_hex: payload.color_hex,
+    })?;
+
+    state.db.ensure_default_folders(&account_id)?;
+    let summary = state.db.get_account(&account_id)?;
+    state.sync_manager.start_or_restart_worker(summary.clone());
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn account_start_gmail_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    proxy_url: Option<String>,
+) -> AppResult<AccountSummary> {
+    let clean_proxy = proxy_url.filter(|s| !s.trim().is_empty());
+    let oauth_res = run_gmail_loopback_pkce(&state.vault, clean_proxy.as_deref(), |url| {
+        app.opener()
+            .open_url(url, None::<&str>)
+            .map_err(|e| AppError::OAuth(format!("调起浏览器失败: {e}")))
+    })
+    .await?;
+
+    let account_id = state
+        .db
+        .get_account_by_email(&oauth_res.email)?
+        .map(|a| a.id)
+        .unwrap_or_else(|| format!("acc-{}", uuid::Uuid::new_v4().simple()));
+
+    let cred_key = state
+        .vault
+        .save_account_secret(&account_id, &oauth_res.secret)?;
+
+    state.db.insert_or_update_account(&NewAccountRecord {
+        id: account_id.clone(),
+        display_name: oauth_res.display_name,
+        email: oauth_res.email,
+        provider: "gmail".to_string(),
+        auth_type: "oauth2".to_string(),
+        credential_key: cred_key,
+        imap_host: "imap.gmail.com".to_string(),
+        imap_port: 993,
+        smtp_host: "smtp.gmail.com".to_string(),
+        smtp_port: 587,
+        proxy_url: clean_proxy,
+        auto_append_sent: false,
+        signature: "Sent from MacMail".to_string(),
+        color_hex: "#4285f4".to_string(),
+    })?;
+
+    state.db.ensure_default_folders(&account_id)?;
+    let summary = state.db.get_account(&account_id)?;
+    state.sync_manager.start_or_restart_worker(summary.clone());
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn account_update_proxy(
+    state: State<'_, AppState>,
+    account_id: String,
+    proxy_url: Option<String>,
+) -> AppResult<()> {
+    let clean = proxy_url.filter(|s| !s.trim().is_empty());
+    state
+        .db
+        .update_account_proxy(&account_id, clean.as_deref())?;
+    let updated = state.db.get_account(&account_id)?;
+    state.sync_manager.start_or_restart_worker(updated);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn account_update_signature(
+    state: State<'_, AppState>,
+    account_id: String,
+    signature: String,
+) -> AppResult<()> {
+    state.db.update_account_signature(&account_id, &signature)
+}
+
+#[tauri::command]
+pub async fn account_delete(state: State<'_, AppState>, account_id: String) -> AppResult<()> {
+    state.sync_manager.stop_worker(&account_id);
+    state.vault.delete_account_secret(&account_id)?;
+    state.db.delete_account(&account_id)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn account_test_connection(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> AppResult<HealthReport> {
+    let account = state.db.get_account(&account_id)?;
+    Ok(test_account_health(&account, &state.vault).await)
+}
+
+#[tauri::command]
+pub async fn account_sync_now(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> AppResult<()> {
+    state.sync_manager.trigger_sync_now(account_id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn messages_list(
+    state: State<'_, AppState>,
+    query: MessageListQuery,
+) -> AppResult<PagedMessages> {
+    state.db.list_messages(&query)
+}
+
+#[tauri::command]
+pub async fn messages_search(
+    state: State<'_, AppState>,
+    keyword: String,
+    limit: usize,
+) -> AppResult<Vec<MessageSummary>> {
+    let conn = state.db.lock()?;
+    search_messages_fts(&conn, &keyword, limit)
+}
+
+#[tauri::command]
+pub async fn message_get_detail(
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<MessageDetail> {
+    state.db.get_message_detail(&id, Some(&state.file_crypto))
+}
+
+#[tauri::command]
+pub async fn message_update_flags(
+    state: State<'_, AppState>,
+    id: String,
+    unread: Option<bool>,
+    flagged: Option<bool>,
+) -> AppResult<()> {
+    let (account_id, folder_role, uid) = state.db.update_message_flags(&id, unread, flagged)?;
+    if let Ok(account) = state.db.get_account(&account_id) {
+        let sync = state.sync_manager.clone();
+        tokio::spawn(async move {
+            let _ = sync
+                .sync_flags_to_remote(&account, &folder_role, uid, unread, flagged)
+                .await;
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn message_move(
+    state: State<'_, AppState>,
+    id: String,
+    target_folder: String,
+) -> AppResult<()> {
+    let (account_id, from_role, uid) = state.db.move_message(&id, &target_folder)?;
+    if let Ok(account) = state.db.get_account(&account_id) {
+        let sync = state.sync_manager.clone();
+        tokio::spawn(async move {
+            let _ = sync
+                .move_remote_message(&account, &from_role, uid, &target_folder)
+                .await;
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn attachment_download(
+    state: State<'_, AppState>,
+    attachment_id: String,
+) -> AppResult<String> {
+    let saved = state
+        .sync_manager
+        .fetch_and_cache_attachment(&attachment_id)
+        .await?;
+    Ok(saved.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn outbox_enqueue(
+    state: State<'_, AppState>,
+    payload: SendEmailInput,
+) -> AppResult<String> {
+    let id = state.db.enqueue_outbox(&payload)?;
+    state.outbox_router.notify_new_outbox();
+    Ok(id)
+}
+
+#[tauri::command]
+pub async fn outbox_list(state: State<'_, AppState>) -> AppResult<Vec<OutboxItem>> {
+    state.db.list_outbox()
+}
+
+#[tauri::command]
+pub async fn window_open_compose(
+    app: AppHandle,
+    mode: String,
+    reply_to_id: Option<String>,
+    account_id: Option<String>,
+) -> AppResult<()> {
+    open_compose_window(&app, &mode, reply_to_id.as_deref(), account_id.as_deref())
+}

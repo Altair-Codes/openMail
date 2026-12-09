@@ -1,0 +1,598 @@
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+use crate::db::repo::NewAccountRecord;
+use crate::db::search::search_messages_fts;
+use crate::db::Database;
+use crate::mail::imap_client::{discover_and_store_folders, open_imap_session};
+use crate::mail::imap_worker::sync_single_folder;
+use crate::mail::smtp_router::OutboxRouter;
+use crate::models::SendEmailInput;
+use crate::privacy::img_proxy::fetch_remote_image_stripped;
+use crate::security::file_crypto::FileCrypto;
+use crate::security::vault::{AccountSecret, MemoryVault, VaultStore};
+
+fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "macmail-test-{tag}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn sqlcipher_prevents_plain_sqlite_access_and_hides_plaintext() {
+    let dir = temp_test_dir("sqlcipher");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+    let crypto = FileCrypto::derive_from_master(&master).unwrap();
+
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+    let cred_key = vault
+        .save_account_secret(
+            "acc-test-163",
+            &AccountSecret {
+                password: Some("SUPER_SECRET_AUTH_CODE_9988".to_string()),
+                access_token: None,
+                refresh_token: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(cred_key, "macmail.win:acc-test-163");
+
+    db.insert_or_update_account(&NewAccountRecord {
+        id: "acc-test-163".to_string(),
+        display_name: "Test 163".to_string(),
+        email: "tester@163.com".to_string(),
+        provider: "netease163".to_string(),
+        auth_type: "app_password".to_string(),
+        credential_key: cred_key,
+        imap_host: "imap.163.com".to_string(),
+        imap_port: 993,
+        smtp_host: "smtp.163.com".to_string(),
+        smtp_port: 465,
+        proxy_url: None,
+        auto_append_sent: true,
+        signature: "Best".to_string(),
+        color_hex: "#e11d48".to_string(),
+    })
+    .unwrap();
+
+    let body_path = dir.join("bodies").join("msg1.enc");
+    crypto
+        .write_encrypted_file(&body_path, b"<p>TopSecretBodyMarker_XYZ</p>")
+        .unwrap();
+    drop(db);
+
+    // 1. Plain SQLite connection WITHOUT PRAGMA key must fail
+    let plain_conn = rusqlite::Connection::open(&db_path).unwrap();
+    let res: Result<i64, _> =
+        plain_conn.query_row("SELECT count(*) FROM accounts", [], |r| r.get(0));
+    assert!(res.is_err(), "Unencrypted SQLite must NOT read SQLCipher mail.db");
+
+    // 2. Raw disk bytes must contain neither password nor encrypted HTML body plaintext
+    let db_bytes = std::fs::read(&db_path).unwrap();
+    assert!(
+        !db_bytes
+            .windows(b"tester@163.com".len())
+            .any(|w| w == b"tester@163.com"),
+        "Database must be encrypted on disk"
+    );
+    assert!(
+        !db_bytes
+            .windows(b"SUPER_SECRET_AUTH_CODE_9988".len())
+            .any(|w| w == b"SUPER_SECRET_AUTH_CODE_9988"),
+        "Credential secret must never exist in DB"
+    );
+    let body_bytes = std::fs::read(&body_path).unwrap();
+    assert!(
+        !body_bytes
+            .windows(b"TopSecretBodyMarker_XYZ".len())
+            .any(|w| w == b"TopSecretBodyMarker_XYZ"),
+        "HTML body file must be encrypted on disk"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fts5_search_across_10000_bilingual_messages_under_50ms() {
+    let dir = temp_test_dir("fts5-bench");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+
+    {
+        let mut conn = db.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..10_000usize {
+            let acc_idx = i % 6;
+            let acc_id = format!("acc-{acc_idx}");
+            let msg_id = format!("msg-{i}");
+            let subject = if i == 9_876 {
+                "【电子发票】阿里云 1280 元账单已开具".to_string()
+            } else if i == 5_432 {
+                "MacMail Windows 11 Mica 架构评审".to_string()
+            } else {
+                format!("Weekly Engineering Digest #{i}")
+            };
+            let body = if i == 9_876 {
+                "订单号 2026120900812 对应的增值税电子普通发票可下载".to_string()
+            } else {
+                format!("Routine status update payload number {i} for team sync.")
+            };
+
+            tx.execute(
+                "INSERT INTO messages (id, account_id, folder_role, uid, category, sender_name, sender_email, recipients_json, subject, snippet, body_text, received_at, is_unread, is_flagged, has_attachments)
+                 VALUES (?1, ?2, 'inbox', ?3, 'primary', 'Sender', 'sender@example.com', '[]', ?4, '', ?5, ?6, 1, 0, 0)",
+                rusqlite::params![msg_id, acc_id, i as i64, subject, body, 1_700_000_000i64 + i as i64],
+            ).unwrap();
+            let tokens = crate::db::search::build_cjk_search_tokens(&format!(
+                "{subject} Sender sender@example.com {body}"
+            ));
+            tx.execute(
+                "INSERT INTO messages_fts_cjk(message_id, tokens) VALUES (?1, ?2)",
+                rusqlite::params![msg_id, tokens],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let conn = db.lock().unwrap();
+    let t0 = Instant::now();
+    let cn_hits = search_messages_fts(&conn, "电子发票", 20).unwrap();
+    let elapsed_cn = t0.elapsed();
+    assert_eq!(cn_hits.len(), 1);
+    assert_eq!(cn_hits[0].id, "msg-9876");
+    assert!(
+        elapsed_cn.as_millis() < 50,
+        "Expected <50ms FTS5 Chinese search, got {}ms",
+        elapsed_cn.as_millis()
+    );
+
+    let t1 = Instant::now();
+    let en_hits = search_messages_fts(&conn, "Mica", 20).unwrap();
+    let elapsed_en = t1.elapsed();
+    assert_eq!(en_hits.len(), 1);
+    assert_eq!(en_hits[0].id, "msg-5432");
+    assert!(
+        elapsed_en.as_millis() < 50,
+        "Expected <50ms FTS5 English search, got {}ms",
+        elapsed_en.as_millis()
+    );
+
+    drop(conn);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn imap_163_id_handshake_and_incremental_sync_preserves_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen_commands.clone();
+
+    let raw_email = concat!(
+        "From: =?UTF-8?B?5byg5LiJ?= <zhangsan@163.com>\r\n",
+        "To: tester@163.com\r\n",
+        "Subject: =?UTF-8?B?5rWL6K+V572R5piT5Y+R56Wo?=\r\n",
+        "Message-ID: <test-msg-1@163.com>\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "\r\n",
+        "<html><body><p>这是一封来自 163 模拟服务器的发票测试邮件。</p></body></html>\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.write_all(b"* OK Mock 163 IMAP Ready\r\n").await.unwrap();
+        let (read_half, mut write_half) = socket.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim().to_string();
+            seen_clone.lock().unwrap().push(trimmed.clone());
+            let mut parts = trimmed.splitn(2, ' ');
+            let tag = parts.next().unwrap_or("A0");
+            let cmd = parts.next().unwrap_or("");
+            let cmd_upper = cmd.to_ascii_uppercase();
+
+            if cmd_upper.starts_with("LOGIN ") {
+                write_half
+                    .write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if cmd_upper.starts_with("ID ") {
+                write_half
+                    .write_all(b"* ID (\"name\" \"163\" \"version\" \"1.0\")\r\n")
+                    .await
+                    .unwrap();
+                write_half
+                    .write_all(format!("{tag} OK ID completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if cmd_upper.starts_with("LIST ") {
+                write_half
+                    .write_all(b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n")
+                    .await
+                    .unwrap();
+                write_half
+                    .write_all(b"* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"\r\n")
+                    .await
+                    .unwrap();
+                write_half
+                    .write_all(format!("{tag} OK LIST completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if cmd_upper.starts_with("SELECT ") {
+                let is_inbox = cmd.contains("INBOX");
+                let exists = if is_inbox { 1 } else { 0 };
+                write_half
+                    .write_all(
+                        format!(
+                            "* {exists} EXISTS\r\n* OK [UIDVALIDITY 7788] UIDs valid\r\n* OK [UIDNEXT 102] Predicted next UID\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            } else if cmd_upper.starts_with("UID SEARCH") {
+                if cmd_upper.contains("ALL") {
+                    write_half.write_all(b"* SEARCH 101\r\n").await.unwrap();
+                } else {
+                    write_half.write_all(b"* SEARCH\r\n").await.unwrap();
+                }
+                write_half
+                    .write_all(format!("{tag} OK UID SEARCH completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if cmd_upper.starts_with("UID FETCH") {
+                let header = format!("* 1 FETCH (UID 101 FLAGS () BODY[] {{{}}}\r\n", raw_email.len());
+                write_half.write_all(header.as_bytes()).await.unwrap();
+                write_half.write_all(&raw_email).await.unwrap();
+                write_half.write_all(b")\r\n").await.unwrap();
+                write_half
+                    .write_all(format!("{tag} OK UID FETCH completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if cmd_upper.starts_with("LOGOUT") {
+                write_half
+                    .write_all(format!("* BYE logging out\r\n{tag} OK LOGOUT completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                break;
+            } else {
+                write_half
+                    .write_all(format!("{tag} OK\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    let dir = temp_test_dir("imap-163");
+    let vault: Arc<dyn VaultStore> = Arc::new(MemoryVault::new());
+    let master = vault.get_or_create_master_key().unwrap();
+    let crypto = FileCrypto::derive_from_master(&master).unwrap();
+    let db = Database::open_encrypted(&dir.join("mail.db"), &master).unwrap();
+
+    let cred_key = vault
+        .save_account_secret(
+            "acc-163-mock",
+            &AccountSecret {
+                password: Some("AUTH_CODE_163".to_string()),
+                access_token: None,
+                refresh_token: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+
+    db.insert_or_update_account(&NewAccountRecord {
+        id: "acc-163-mock".to_string(),
+        display_name: "Mock 163".to_string(),
+        email: "tester@163.com".to_string(),
+        provider: "netease163".to_string(),
+        auth_type: "app_password".to_string(),
+        credential_key: cred_key,
+        imap_host: "127.0.0.1".to_string(),
+        imap_port: port,
+        smtp_host: "127.0.0.1".to_string(),
+        smtp_port: 2525,
+        proxy_url: None,
+        auto_append_sent: true,
+        signature: "Sig".to_string(),
+        color_hex: "#e11d48".to_string(),
+    })
+    .unwrap();
+    let acc = db.get_account("acc-163-mock").unwrap();
+
+    let (mut session, id_sent) = open_imap_session(&acc, &vault).await.unwrap();
+    assert!(id_sent, "163 account must send IMAP ID");
+
+    let folders = discover_and_store_folders(&mut session, &db, &acc.id)
+        .await
+        .unwrap();
+    assert!(folders.iter().any(|(_, role)| role == "inbox"));
+
+    let bodies_dir = dir.join("bodies");
+    let added = sync_single_folder(&mut session, &db, &acc, "INBOX", "inbox", &bodies_dir, &crypto)
+        .await
+        .unwrap();
+    assert_eq!(added, 1);
+    let _ = session.logout().await;
+    let _ = server_task.await;
+
+    let cmds = seen_commands.lock().unwrap();
+    let login_pos = cmds.iter().position(|c| c.contains("LOGIN")).unwrap();
+    let id_pos = cmds
+        .iter()
+        .position(|c| c.contains("ID (\"name\" \"MacMail\""))
+        .expect("IMAP ID command must be sent");
+    assert!(id_pos > login_pos, "IMAP ID must be sent right after LOGIN");
+
+    // Verify Chinese subject & transaction classification stored cleanly + credentials intact
+    let detail = db
+        .get_message_detail("acc-163-mock:inbox:101", Some(&crypto))
+        .unwrap();
+    assert_eq!(detail.subject, "测试网易发票");
+    assert_eq!(detail.category, "transactions");
+    assert!(detail.body_html.contains("发票测试邮件"));
+    assert_eq!(
+        vault
+            .load_account_secret("acc-163-mock")
+            .unwrap()
+            .password
+            .as_deref(),
+        Some("AUTH_CODE_163")
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn smtp_router_routes_account_and_appends_to_sent() {
+    let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_port = smtp_listener.local_addr().unwrap().port();
+    let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let imap_port = imap_listener.local_addr().unwrap().port();
+
+    let smtp_captured = Arc::new(Mutex::new(String::new()));
+    let smtp_cap_clone = smtp_captured.clone();
+    let smtp_task = tokio::spawn(async move {
+        let (mut sock, _) = smtp_listener.accept().await.unwrap();
+        sock.write_all(b"220 mock.smtp.163.com ESMTP\r\n").await.unwrap();
+        let (rh, mut wh) = sock.into_split();
+        let mut reader = BufReader::new(rh);
+        let mut line = String::new();
+        let mut in_data = false;
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            if in_data {
+                if line.trim_end() == "." {
+                    in_data = false;
+                    wh.write_all(b"250 2.0.0 OK queued\r\n").await.unwrap();
+                } else {
+                    smtp_cap_clone.lock().unwrap().push_str(&line);
+                }
+                continue;
+            }
+            let up = line.trim().to_ascii_uppercase();
+            if up.starts_with("EHLO") {
+                wh.write_all(b"250-mock.smtp.163.com\r\n250 AUTH PLAIN LOGIN\r\n")
+                    .await
+                    .unwrap();
+            } else if up.starts_with("AUTH ") {
+                wh.write_all(b"235 2.7.0 Authentication successful\r\n")
+                    .await
+                    .unwrap();
+            } else if up.starts_with("MAIL FROM:") || up.starts_with("RCPT TO:") {
+                wh.write_all(b"250 2.1.0 OK\r\n").await.unwrap();
+            } else if up == "DATA" {
+                in_data = true;
+                wh.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await
+                    .unwrap();
+            } else if up == "QUIT" {
+                wh.write_all(b"221 2.0.0 Bye\r\n").await.unwrap();
+                break;
+            } else {
+                wh.write_all(b"250 OK\r\n").await.unwrap();
+            }
+        }
+    });
+
+    let imap_appended = Arc::new(Mutex::new(false));
+    let imap_app_clone = imap_appended.clone();
+    let imap_task = tokio::spawn(async move {
+        let (mut sock, _) = imap_listener.accept().await.unwrap();
+        sock.write_all(b"* OK Mock Sent IMAP\r\n").await.unwrap();
+        let (rh, mut wh) = sock.into_split();
+        let mut reader = BufReader::new(rh);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim().to_string();
+            let mut parts = trimmed.splitn(2, ' ');
+            let tag = parts.next().unwrap_or("A0");
+            let cmd = parts.next().unwrap_or("");
+            let up = cmd.to_ascii_uppercase();
+
+            if up.starts_with("APPEND ") {
+                // Parse literal size `{NNN}`
+                let size_str = trimmed
+                    .split('{')
+                    .nth(1)
+                    .and_then(|s| s.split('}').next())
+                    .unwrap_or("0");
+                let size: usize = size_str.parse().unwrap_or(0);
+                wh.write_all(b"+ Ready for literal data\r\n").await.unwrap();
+                let mut buf = vec![0u8; size + 2]; // +2 for trailing \r\n
+                reader.read_exact(&mut buf).await.unwrap();
+                *imap_app_clone.lock().unwrap() = true;
+                wh.write_all(format!("{tag} OK APPEND completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if up.starts_with("UID SEARCH") {
+                wh.write_all(b"* SEARCH\r\n").await.unwrap();
+                wh.write_all(format!("{tag} OK SEARCH completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if up.starts_with("SELECT ") {
+                wh.write_all(b"* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n")
+                    .await
+                    .unwrap();
+                wh.write_all(format!("{tag} OK SELECT completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if up.starts_with("LOGOUT") {
+                wh.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                break;
+            } else {
+                wh.write_all(format!("{tag} OK\r\n").as_bytes()).await.unwrap();
+            }
+        }
+    });
+
+    let dir = temp_test_dir("smtp-append");
+    let vault: Arc<dyn VaultStore> = Arc::new(MemoryVault::new());
+    let master = vault.get_or_create_master_key().unwrap();
+    let db = Database::open_encrypted(&dir.join("mail.db"), &master).unwrap();
+
+    let cred_key = vault
+        .save_account_secret(
+            "acc-sender-163",
+            &AccountSecret {
+                password: Some("SMTP_PASS".to_string()),
+                access_token: None,
+                refresh_token: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+
+    db.insert_or_update_account(&NewAccountRecord {
+        id: "acc-sender-163".to_string(),
+        display_name: "Demo Sender".to_string(),
+        email: "demo.sender@example.com".to_string(),
+        provider: "netease163".to_string(),
+        auth_type: "app_password".to_string(),
+        credential_key: cred_key,
+        imap_host: "127.0.0.1".to_string(),
+        imap_port,
+        smtp_host: "127.0.0.1".to_string(),
+        smtp_port,
+        proxy_url: None,
+        auto_append_sent: true,
+        signature: "Sent via MacMail".to_string(),
+        color_hex: "#e11d48".to_string(),
+    })
+    .unwrap();
+    db.ensure_default_folders("acc-sender-163").unwrap();
+
+    db.enqueue_outbox(&SendEmailInput {
+        account_id: "acc-sender-163".to_string(),
+        to: vec!["target@example.com".to_string()],
+        cc: vec![],
+        subject: "Multi-account SMTP test".to_string(),
+        body_html: "<p>Hello from 163 account</p>".to_string(),
+        attachments: vec![],
+        in_reply_to: None,
+    })
+    .unwrap();
+
+    let router = OutboxRouter::spawn(db.clone(), vault.clone(), None);
+    router.process_pending_once().await;
+
+    let _ = smtp_task.await;
+    let _ = imap_task.await;
+
+    let smtp_body = smtp_captured.lock().unwrap().clone();
+    assert!(smtp_body.contains("demo.sender@example.com"));
+    assert!(smtp_body.contains("Multi-account SMTP test"));
+    assert!(*imap_appended.lock().unwrap(), "auto_append_sent=1 must APPEND to Sent folder");
+
+    let outbox = db.list_outbox().unwrap();
+    assert_eq!(outbox[0].status, "sent");
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn remote_image_proxy_strips_referer_cookie_and_uses_neutral_ua() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let req_headers = Arc::new(Mutex::new(String::new()));
+    let hdr_clone = req_headers.clone();
+
+    // Minimal valid 1x1 PNG
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let png_clone = png_bytes.clone();
+
+    let srv = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = sock.into_split();
+        let mut reader = BufReader::new(rh);
+        let mut raw = String::new();
+        loop {
+            let mut l = String::new();
+            let n = reader.read_line(&mut l).await.unwrap();
+            if n == 0 || l == "\r\n" {
+                break;
+            }
+            raw.push_str(&l);
+        }
+        *hdr_clone.lock().unwrap() = raw;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png_clone.len()
+        );
+        wh.write_all(head.as_bytes()).await.unwrap();
+        wh.write_all(&png_clone).await.unwrap();
+    });
+
+    let url = url::Url::parse(&format!("http://127.0.0.1:{port}/img.png")).unwrap();
+    let (ct, fetched) = fetch_remote_image_stripped(&url, None).await.unwrap();
+    let _ = srv.await;
+
+    assert_eq!(ct, "image/png");
+    assert_eq!(fetched, png_bytes);
+    let captured = req_headers.lock().unwrap().to_ascii_lowercase();
+    assert!(!captured.contains("referer:"));
+    assert!(!captured.contains("cookie:"));
+    assert!(captured.contains("user-agent: mozilla/5.0 (windows nt 10.0"));
+}

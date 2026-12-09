@@ -1,0 +1,522 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type {
+  AccountSummary,
+  AppPasswordAccountInput,
+  AppSettings,
+  AuthStatusEventPayload,
+  FolderRole,
+  FolderSummary,
+  HealthReport,
+  MessageCategory,
+  MessageDetail,
+  MessageListQuery,
+  MessageSummary,
+  NewMessagesEventPayload,
+  OutboxDeliveryEventPayload,
+  OutboxItem,
+  PagedMessages,
+  SendEmailInput,
+} from '../types/mail';
+import {
+  createDemoAccounts,
+  createDemoFolders,
+  createDemoMessages,
+} from '../data/demoSeed';
+
+export function isTauriEnvironment(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+const SETTINGS_STORAGE_KEY = 'macmail.settings.v1';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  theme: 'system',
+  sidebarWidth: 244,
+  listWidth: 356,
+  minimizeToTrayOnClose: true,
+  previewWin11Controls: false,
+  demoMode: false,
+  gmailClientIdConfigured: false,
+  gmailClientIdPreview: null,
+};
+
+// In-memory Sandbox state (only populated when demoMode is explicitly enabled)
+class DemoSandbox {
+  accounts: AccountSummary[];
+  folders: FolderSummary[];
+  messages: MessageDetail[];
+  outbox: OutboxItem[];
+
+  constructor(populated: boolean) {
+    if (populated) {
+      this.accounts = createDemoAccounts();
+      this.folders = createDemoFolders(this.accounts);
+      this.messages = createDemoMessages();
+      this.outbox = [];
+    } else {
+      this.accounts = [];
+      this.folders = [];
+      this.messages = [];
+      this.outbox = [];
+    }
+  }
+
+  reset(populated = true) {
+    if (populated) {
+      this.accounts = createDemoAccounts();
+      this.folders = createDemoFolders(this.accounts);
+      this.messages = createDemoMessages();
+      this.outbox = [];
+    } else {
+      this.accounts = [];
+      this.folders = [];
+      this.messages = [];
+      this.outbox = [];
+    }
+  }
+
+  recalcUnread() {
+    for (const acc of this.accounts) {
+      acc.unreadCount = this.messages.filter(
+        (m) => m.accountId === acc.id && m.folderRole === 'inbox' && m.isUnread,
+      ).length;
+    }
+    for (const folder of this.folders) {
+      folder.unreadCount = this.messages.filter(
+        (m) =>
+          m.accountId === folder.accountId &&
+          m.folderRole === folder.role &&
+          m.isUnread,
+      ).length;
+    }
+  }
+}
+
+const demoSandbox = new DemoSandbox(true);
+const emptyBrowserSandbox = new DemoSandbox(false);
+
+function pickSandbox(demoMode: boolean): DemoSandbox | null {
+  if (demoMode) return demoSandbox;
+  if (!isTauriEnvironment()) return emptyBrowserSandbox;
+  return null;
+}
+
+export function loadLocalSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+export function saveLocalSettings(patch: Partial<AppSettings>): AppSettings {
+  const next = { ...loadLocalSettings(), ...patch };
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
+}
+
+function toSummary(detail: MessageDetail): MessageSummary {
+  const { bodyText: _bt, bodyHtml: _bh, attachments: _att, ...summary } = detail;
+  return summary;
+}
+
+export const mailApi = {
+  async getSettings(): Promise<AppSettings> {
+    const local = loadLocalSettings();
+    if (!isTauriEnvironment()) return local;
+    try {
+      const remote = await invoke<AppSettings>('settings_get');
+      saveLocalSettings(remote);
+      return remote;
+    } catch {
+      return local;
+    }
+  },
+
+  async updateSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
+    const merged = saveLocalSettings(patch);
+    if (!isTauriEnvironment()) return merged;
+    try {
+      return await invoke<AppSettings>('settings_update', { settings: merged });
+    } catch {
+      return merged;
+    }
+  },
+
+  async saveGmailOAuthClient(clientId: string, clientSecret: string): Promise<AppSettings> {
+    if (!isTauriEnvironment()) {
+      return saveLocalSettings({
+        gmailClientIdConfigured: clientId.trim().length > 0,
+        gmailClientIdPreview: clientId.trim() ? `${clientId.slice(0, 12)}...` : null,
+      });
+    }
+    return invoke<AppSettings>('settings_set_gmail_oauth_client', {
+      clientId,
+      clientSecret,
+    });
+  },
+
+  async accountsList(demoMode: boolean): Promise<AccountSummary[]> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      sb.recalcUnread();
+      return structuredClone(sb.accounts);
+    }
+    return invoke<AccountSummary[]>('accounts_list');
+  },
+
+  async foldersList(demoMode: boolean, accountId?: string | null): Promise<FolderSummary[]> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      sb.recalcUnread();
+      return sb.folders.filter((f) => !accountId || f.accountId === accountId);
+    }
+    return invoke<FolderSummary[]>('folders_list', { accountId: accountId ?? null });
+  },
+
+  async accountAddAppPassword(
+    payload: AppPasswordAccountInput,
+    demoMode: boolean,
+  ): Promise<AccountSummary> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const id = `acc-demo-${Date.now()}`;
+      const acc: AccountSummary = {
+        id,
+        displayName: payload.displayName,
+        email: payload.email,
+        provider: payload.provider,
+        authType: 'app_password',
+        imapHost: payload.imapHost,
+        imapPort: payload.imapPort,
+        smtpHost: payload.smtpHost,
+        smtpPort: payload.smtpPort,
+        proxyUrl: payload.proxyUrl,
+        autoAppendSent: payload.autoAppendSent,
+        signature: payload.signature,
+        colorHex: payload.colorHex,
+        syncStatus: 'online',
+        lastSyncAt: Math.floor(Date.now() / 1000),
+        unreadCount: 0,
+        statusDetail: 'Demo 模拟接入成功',
+      };
+      sb.accounts.push(acc);
+      sb.folders.push(...createDemoFolders([acc]));
+      return structuredClone(acc);
+    }
+    return invoke<AccountSummary>('account_add_app_password', { payload });
+  },
+
+  async accountStartGmailOAuth(
+    demoMode: boolean,
+    proxyUrl?: string | null,
+  ): Promise<AccountSummary> {
+    if (!isTauriEnvironment() || demoMode) {
+      throw new Error('请先在设置中关闭 Demo 沙盒并配置 Gmail OAuth2 Client ID 后发起真实授权。');
+    }
+    return invoke<AccountSummary>('account_start_gmail_oauth', {
+      proxyUrl: proxyUrl ?? null,
+    });
+  },
+
+  async accountUpdateProxy(
+    accountId: string,
+    proxyUrl: string | null,
+    demoMode: boolean,
+  ): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const target = sb.accounts.find((a) => a.id === accountId);
+      if (target) {
+        target.proxyUrl = proxyUrl;
+        target.statusDetail = proxyUrl ? `代理 ${proxyUrl}` : '直连';
+      }
+      return;
+    }
+    return invoke<void>('account_update_proxy', { accountId, proxyUrl });
+  },
+
+  async accountUpdateSignature(
+    accountId: string,
+    signature: string,
+    demoMode: boolean,
+  ): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const target = sb.accounts.find((a) => a.id === accountId);
+      if (target) target.signature = signature;
+      return;
+    }
+    return invoke<void>('account_update_signature', { accountId, signature });
+  },
+
+  async accountDelete(accountId: string, demoMode: boolean): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      sb.accounts = sb.accounts.filter((a) => a.id !== accountId);
+      sb.folders = sb.folders.filter((f) => f.accountId !== accountId);
+      sb.messages = sb.messages.filter((m) => m.accountId !== accountId);
+      return;
+    }
+    return invoke<void>('account_delete', { accountId });
+  },
+
+  async accountTestConnection(
+    accountId: string,
+    demoMode: boolean,
+  ): Promise<HealthReport> {
+    if (pickSandbox(demoMode)) {
+      return {
+        accountId,
+        ok: true,
+        imapOk: true,
+        smtpOk: true,
+        imapLatencyMs: 68,
+        smtpLatencyMs: 84,
+        imapIdSent: true,
+        foldersDetected: ['INBOX', 'Sent', 'Drafts', 'Archive', 'Junk', 'Trash'],
+        errorMessage: null,
+      };
+    }
+    return invoke<HealthReport>('account_test_connection', { accountId });
+  },
+
+  async accountSyncNow(accountId: string | null, demoMode: boolean): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const now = Math.floor(Date.now() / 1000);
+      for (const acc of sb.accounts) {
+        if (!accountId || acc.id === accountId) {
+          acc.lastSyncAt = now;
+          acc.syncStatus = 'online';
+        }
+      }
+      return;
+    }
+    return invoke<void>('account_sync_now', { accountId });
+  },
+
+  async messagesList(
+    query: MessageListQuery,
+    demoMode: boolean,
+  ): Promise<PagedMessages> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const byScope = sb.messages.filter((m) => {
+        if (query.accountId && m.accountId !== query.accountId) return false;
+        if (m.folderRole !== query.folderRole) return false;
+        if (query.unreadOnly && !m.isUnread) return false;
+        if (query.flaggedOnly && !m.isFlagged) return false;
+        return true;
+      });
+
+      const categoryCounts: Record<MessageCategory, number> = {
+        primary: 0,
+        transactions: 0,
+        updates: 0,
+        promotions: 0,
+      };
+      for (const m of byScope) {
+        categoryCounts[m.category] += 1;
+      }
+
+      const filtered =
+        query.category === 'all'
+          ? byScope
+          : byScope.filter((m) => m.category === query.category);
+
+      const sorted = [...filtered].sort((a, b) => b.receivedAt - a.receivedAt);
+      const slice = sorted.slice(query.offset, query.offset + query.limit);
+
+      return {
+        items: slice.map(toSummary),
+        total: sorted.length,
+        categoryCounts,
+        hasMore: query.offset + slice.length < sorted.length,
+      };
+    }
+    return invoke<PagedMessages>('messages_list', { query });
+  },
+
+  async messagesSearch(
+    keyword: string,
+    limit: number,
+    demoMode: boolean,
+  ): Promise<MessageSummary[]> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const q = keyword.trim().toLowerCase();
+      if (!q) return [];
+      return sb.messages
+        .filter(
+          (m) =>
+            m.subject.toLowerCase().includes(q) ||
+            (m.senderName ?? '').toLowerCase().includes(q) ||
+            m.senderEmail.toLowerCase().includes(q) ||
+            m.bodyText.toLowerCase().includes(q),
+        )
+        .slice(0, limit)
+        .map(toSummary);
+    }
+    return invoke<MessageSummary[]>('messages_search', { keyword, limit });
+  },
+
+  async messageGetDetail(id: string, demoMode: boolean): Promise<MessageDetail> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const found = sb.messages.find((m) => m.id === id);
+      if (!found) throw new Error('未找到邮件');
+      return structuredClone(found);
+    }
+    return invoke<MessageDetail>('message_get_detail', { id });
+  },
+
+  async messageUpdateFlags(
+    id: string,
+    unread: boolean | null,
+    flagged: boolean | null,
+    demoMode: boolean,
+  ): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const found = sb.messages.find((m) => m.id === id);
+      if (found) {
+        if (unread !== null) found.isUnread = unread;
+        if (flagged !== null) found.isFlagged = flagged;
+      }
+      sb.recalcUnread();
+      return;
+    }
+    return invoke<void>('message_update_flags', { id, unread, flagged });
+  },
+
+  async messageMove(
+    id: string,
+    targetFolder: FolderRole,
+    demoMode: boolean,
+  ): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const found = sb.messages.find((m) => m.id === id);
+      if (found) {
+        found.folderRole = targetFolder;
+      }
+      sb.recalcUnread();
+      return;
+    }
+    return invoke<void>('message_move', { id, targetFolder });
+  },
+
+  async attachmentDownload(
+    attachmentId: string,
+    demoMode: boolean,
+  ): Promise<string> {
+    if (pickSandbox(demoMode)) {
+      return `Demo 模式提示：附件 ${attachmentId} 已在真实模式下支持按需从 IMAP 下载并解密保存。`;
+    }
+    return invoke<string>('attachment_download', { attachmentId });
+  },
+
+  async outboxEnqueue(
+    payload: SendEmailInput,
+    demoMode: boolean,
+  ): Promise<string> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const id = `outbox-demo-${Date.now()}`;
+      const acc = sb.accounts.find((a) => a.id === payload.accountId);
+      const sentMsg: MessageDetail = {
+        id: `msg-sent-${Date.now()}`,
+        accountId: payload.accountId,
+        folderRole: 'sent',
+        uid: Math.floor(Date.now() / 1000),
+        messageId: `<${id}@macmail.demo>`,
+        threadId: null,
+        category: 'primary',
+        senderName: acc?.displayName ?? 'Me',
+        senderEmail: acc?.email ?? 'me@demo.local',
+        recipients: payload.to.map((email) => ({ name: null, email })),
+        subject: payload.subject || '(无主题)',
+        snippet: payload.bodyHtml.replace(/<[^>]+>/g, '').slice(0, 120),
+        bodyText: payload.bodyHtml.replace(/<[^>]+>/g, ''),
+        bodyHtml: payload.bodyHtml,
+        receivedAt: Math.floor(Date.now() / 1000),
+        isUnread: false,
+        isFlagged: false,
+        hasAttachments: payload.attachments.length > 0,
+        attachments: [],
+      };
+      sb.messages.unshift(sentMsg);
+      sb.outbox.unshift({
+        id,
+        accountId: payload.accountId,
+        to: payload.to,
+        subject: payload.subject,
+        status: 'sent',
+        retryCount: 0,
+        lastError: null,
+        createdAt: Math.floor(Date.now() / 1000),
+      });
+      return id;
+    }
+    return invoke<string>('outbox_enqueue', { payload });
+  },
+
+  async outboxList(demoMode: boolean): Promise<OutboxItem[]> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      return structuredClone(sb.outbox);
+    }
+    return invoke<OutboxItem[]>('outbox_list');
+  },
+
+  async windowOpenCompose(
+    mode: 'new' | 'reply' | 'replyAll' | 'forward',
+    replyToId: string | null,
+    accountId?: string | null,
+  ): Promise<void> {
+    if (!isTauriEnvironment()) {
+      const url = `/compose.html?mode=${encodeURIComponent(mode)}${
+        replyToId ? `&replyToId=${encodeURIComponent(replyToId)}` : ''
+      }${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ''}`;
+      window.open(url, '_blank', 'width=820,height=660');
+      return;
+    }
+    return invoke<void>('window_open_compose', {
+      mode,
+      replyToId,
+      accountId: accountId ?? null,
+    });
+  },
+
+  async subscribeEvents(handlers: {
+    onNewMessages: (p: NewMessagesEventPayload) => void;
+    onAuthStatus: (p: AuthStatusEventPayload) => void;
+    onOutboxResult: (p: OutboxDeliveryEventPayload) => void;
+  }): Promise<UnlistenFn[]> {
+    if (!isTauriEnvironment()) return [];
+    const u1 = await listen<NewMessagesEventPayload>('mail:new_messages', (e) =>
+      handlers.onNewMessages(e.payload),
+    );
+    const u2 = await listen<AuthStatusEventPayload>('auth:status_changed', (e) =>
+      handlers.onAuthStatus(e.payload),
+    );
+    const u3 = await listen<OutboxDeliveryEventPayload>(
+      'outbox:delivery_result',
+      (e) => handlers.onOutboxResult(e.payload),
+    );
+    return [u1, u2, u3];
+  },
+
+  resetDemoSandbox() {
+    demoSandbox.reset(true);
+    emptyBrowserSandbox.reset(false);
+  },
+};

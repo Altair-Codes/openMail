@@ -1,0 +1,325 @@
+use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart};
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
+use lettre::Message;
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use crate::auth::oauth_gmail::ensure_valid_access_token;
+use crate::db::repo::PendingOutboxRow;
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
+use crate::mail::imap_client::open_imap_session;
+use crate::mail::proxy_dial::{connect_tcp_with_proxy, connect_tls_with_proxy};
+use crate::models::{AccountSummary, OutboxDeliveryEventPayload};
+use crate::security::vault::VaultStore;
+
+#[derive(Clone)]
+pub struct OutboxRouter {
+    db: Database,
+    vault: Arc<dyn VaultStore>,
+    app_handle: Option<AppHandle>,
+    wake_tx: mpsc::UnboundedSender<()>,
+}
+
+impl OutboxRouter {
+    pub fn spawn(
+        db: Database,
+        vault: Arc<dyn VaultStore>,
+        app_handle: Option<AppHandle>,
+    ) -> Self {
+        let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<()>();
+        let router = Self {
+            db: db.clone(),
+            vault: vault.clone(),
+            app_handle: app_handle.clone(),
+            wake_tx,
+        };
+
+        let worker = router.clone();
+        let fut = async move {
+            loop {
+                worker.process_pending_once().await;
+                tokio::select! {
+                    _ = wake_rx.recv() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+            }
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(fut);
+        } else {
+            tauri::async_runtime::spawn(fut);
+        }
+
+        router
+    }
+
+    pub fn notify_new_outbox(&self) {
+        let _ = self.wake_tx.send(());
+    }
+
+    fn emit_result(&self, item: &PendingOutboxRow, status: &str, retry_count: i64, error: Option<&str>) {
+        if let Some(app) = &self.app_handle {
+            let _ = app.emit(
+                "outbox:delivery_result",
+                OutboxDeliveryEventPayload {
+                    outbox_id: item.id.clone(),
+                    account_id: item.account_id.clone(),
+                    status: status.to_string(),
+                    retry_count,
+                    error: error.map(|s| s.to_string()),
+                },
+            );
+        }
+    }
+
+    pub async fn process_pending_once(&self) {
+        let Ok(items) = self.db.list_pending_outbox() else {
+            return;
+        };
+        for item in items {
+            let _ = self
+                .db
+                .update_outbox_status(&item.id, "sending", item.retry_count, None);
+            match self.deliver_item(&item).await {
+                Ok(()) => {
+                    let _ = self
+                        .db
+                        .update_outbox_status(&item.id, "sent", item.retry_count, None);
+                    self.emit_result(&item, "sent", item.retry_count, None);
+                }
+                Err(err) => {
+                    let next_retry = item.retry_count + 1;
+                    let err_str = err.to_string();
+                    warn!("Outbox {} delivery failed (try {}): {}", item.id, next_retry, err_str);
+                    let _ = self
+                        .db
+                        .update_outbox_status(&item.id, "failed", next_retry, Some(&err_str));
+                    self.emit_result(&item, "failed", next_retry, Some(&err_str));
+                }
+            }
+        }
+    }
+
+    pub async fn deliver_item(&self, item: &PendingOutboxRow) -> AppResult<()> {
+        let account = self.db.get_account(&item.account_id)?;
+        let (email_msg, raw_rfc822, msg_id_header) = build_mime_message(&account, item)?;
+
+        let mut conn = connect_and_auth_smtp(&account, &self.vault).await?;
+        conn.send(email_msg.envelope(), &raw_rfc822)
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("SMTP 发信失败: {e}")))?;
+        let _ = conn.quit().await;
+
+        if account.auto_append_sent {
+            if let Err(err) =
+                ensure_sent_appended(&account, &self.vault, &self.db, &raw_rfc822, msg_id_header.as_deref()).await
+            {
+                warn!("auto_append_sent fallback warning for {}: {}", account.email, err);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+pub fn build_mime_message(
+    account: &AccountSummary,
+    item: &PendingOutboxRow,
+) -> AppResult<(Message, Vec<u8>, Option<String>)> {
+    let from_mb: Mailbox = format!("{} <{}>", account.display_name, account.email)
+        .parse()
+        .map_err(|e| AppError::InvalidInput(format!("发件人地址格式无效: {e}")))?;
+
+    let msg_id = format!("<{}@{}>", uuid::Uuid::new_v4().simple(), account.email.split('@').nth(1).unwrap_or("macmail.local"));
+    let mut builder = Message::builder()
+        .from(from_mb)
+        .message_id(Some(msg_id.clone()))
+        .subject(&item.subject);
+
+    if let Some(reply_to) = item.in_reply_to.as_ref().filter(|s| !s.is_empty()) {
+        builder = builder.in_reply_to(reply_to.clone());
+    }
+
+    for to_addr in &item.to {
+        let mb: Mailbox = to_addr
+            .parse()
+            .map_err(|e| AppError::InvalidInput(format!("收件人 '{to_addr}' 无效: {e}")))?;
+        builder = builder.to(mb);
+    }
+    for cc_addr in &item.cc {
+        let mb: Mailbox = cc_addr
+            .parse()
+            .map_err(|e| AppError::InvalidInput(format!("抄送地址 '{cc_addr}' 无效: {e}")))?;
+        builder = builder.cc(mb);
+    }
+
+    let plain_body = strip_html(&item.body_html);
+    let alt_part = MultiPart::alternative_plain_html(plain_body, item.body_html.clone());
+
+    let message = if item.attachments.is_empty() {
+        builder
+            .multipart(alt_part)
+            .map_err(|e| AppError::MailProtocol(format!("组装邮件失败: {e}")))?
+    } else {
+        let mut mixed = MultiPart::mixed().multipart(alt_part);
+        for att in &item.attachments {
+            let path = std::path::Path::new(&att.path);
+            if path.exists() {
+                let bytes = std::fs::read(path)?;
+                let ct = ContentType::parse(&att.mime_type)
+                    .unwrap_or(ContentType::parse("application/octet-stream").unwrap());
+                mixed = mixed.singlepart(Attachment::new(att.filename.clone()).body(bytes, ct));
+            }
+        }
+        builder
+            .multipart(mixed)
+            .map_err(|e| AppError::MailProtocol(format!("组装附件邮件失败: {e}")))?
+    };
+
+    let formatted = message.formatted();
+    Ok((message, formatted, Some(msg_id)))
+}
+
+async fn connect_and_auth_smtp(
+    account: &AccountSummary,
+    vault: &Arc<dyn VaultStore>,
+) -> AppResult<AsyncSmtpConnection> {
+    let hello = ClientId::Domain("macmail.local".to_string());
+    let is_loopback_plain = (account.smtp_host == "127.0.0.1" || account.smtp_host == "localhost")
+        && account.smtp_port != 465
+        && account.smtp_port != 587;
+
+    let mut conn = if is_loopback_plain {
+        let tcp = connect_tcp_with_proxy(
+            &account.smtp_host,
+            account.smtp_port,
+            account.proxy_url.as_deref(),
+        )
+        .await?;
+        AsyncSmtpConnection::connect_with_transport(Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)), &hello)
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("连接本地测试 SMTP 失败: {e}")))?
+    } else if account.smtp_port == 465 {
+        let tls_stream = connect_tls_with_proxy(
+            &account.smtp_host,
+            account.smtp_port,
+            account.proxy_url.as_deref(),
+        )
+        .await?;
+        AsyncSmtpConnection::connect_with_transport(Box::new(tls_stream), &hello)
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("SMTP SSL 握手失败: {e}")))?
+    } else {
+        let tcp = connect_tcp_with_proxy(
+            &account.smtp_host,
+            account.smtp_port,
+            account.proxy_url.as_deref(),
+        )
+        .await?;
+        let mut c = AsyncSmtpConnection::connect_with_transport(
+            Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)),
+            &hello,
+        )
+        .await
+        .map_err(|e| AppError::MailProtocol(format!("SMTP EHLO 失败: {e}")))?;
+        let tls_params = TlsParameters::new_rustls(account.smtp_host.clone())
+            .map_err(|e| AppError::Network(format!("构建 STARTTLS 参数失败: {e}")))?;
+        c.starttls(tls_params, &hello)
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("SMTP STARTTLS 升级失败: {e}")))?;
+        c
+    };
+
+    if account.auth_type == "oauth2" {
+        let (access_token, _) =
+            ensure_valid_access_token(vault, &account.id, account.proxy_url.as_deref()).await?;
+        let creds = Credentials::new(account.email.clone(), access_token);
+        conn.auth(&[Mechanism::Xoauth2], &creds)
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("SMTP XOAUTH2 认证失败: {e}")))?;
+    } else {
+        let secret = vault.load_account_secret(&account.id)?;
+        let password = secret
+            .password
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::NotFound("SMTP 授权码缺失".to_string()))?;
+        let creds = Credentials::new(account.email.clone(), password);
+        conn.auth(&[Mechanism::Plain, Mechanism::Login], &creds)
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("SMTP 登录认证失败: {e}")))?;
+    }
+
+    Ok(conn)
+}
+
+pub async fn probe_smtp_auth(account: &AccountSummary, vault: &Arc<dyn VaultStore>) -> AppResult<()> {
+    let mut conn = connect_and_auth_smtp(account, vault).await?;
+    let _ = conn.quit().await;
+    Ok(())
+}
+
+/// When `auto_append_sent = true` (e.g. 163 / QQ), checks if the sent folder
+/// already contains the Message-ID; if missing, performs IMAP APPEND.
+pub async fn ensure_sent_appended(
+    account: &AccountSummary,
+    vault: &Arc<dyn VaultStore>,
+    db: &Database,
+    raw_rfc822: &[u8],
+    message_id: Option<&str>,
+) -> AppResult<()> {
+    let sent_mailbox = db
+        .get_folder_remote_name(&account.id, "sent")?
+        .unwrap_or_else(|| "Sent".to_string());
+
+    let (mut session, _) = open_imap_session(account, vault).await?;
+    session
+        .select(&sent_mailbox)
+        .await
+        .map_err(|e| AppError::MailProtocol(format!("选择已发送文件夹 '{sent_mailbox}' 失败: {e}")))?;
+
+    let mut already_exists = false;
+    if let Some(msgid) = message_id {
+        let clean = msgid.trim_matches(|c| c == '<' || c == '>');
+        if let Ok(found) = session
+            .uid_search(format!("HEADER Message-ID \"{clean}\""))
+            .await
+        {
+            already_exists = !found.is_empty();
+        }
+    }
+
+    if !already_exists {
+        info!("Appending sent message to {}:{}", account.email, sent_mailbox);
+        session
+            .append(&sent_mailbox, Some("(\\Seen)"), None, raw_rfc822)
+            .await
+            .map_err(|e| AppError::MailProtocol(format!("IMAP APPEND 已发送失败: {e}")))?;
+    }
+
+    let _ = session.logout().await;
+    Ok(())
+}
+
+fn strip_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}

@@ -1,0 +1,425 @@
+import { create } from 'zustand';
+import { mailApi } from '../services/mailApi';
+import type {
+  AccountSummary,
+  AppSettings,
+  CategoryFilter,
+  FolderRole,
+  FolderSummary,
+  MessageCategory,
+  MessageDetail,
+  MessageSummary,
+} from '../types/mail';
+
+interface MailState {
+  initialized: boolean;
+  settings: AppSettings;
+  accounts: AccountSummary[];
+  folders: FolderSummary[];
+  selectedAccountId: string | null;
+  selectedFolderRole: FolderRole;
+  selectedCategory: CategoryFilter;
+  unreadOnly: boolean;
+  flaggedOnly: boolean;
+  searchKeyword: string;
+  searchResults: MessageSummary[] | null;
+  searchLatencyMs: number | null;
+  messages: MessageSummary[];
+  totalMessages: number;
+  hasMore: boolean;
+  categoryCounts: Record<MessageCategory, number>;
+  selectedMessageId: string | null;
+  selectedMessageDetail: MessageDetail | null;
+  detailLoading: boolean;
+  loadingList: boolean;
+  syncing: boolean;
+  allowRemoteImagesByMsgId: Record<string, boolean>;
+  toast: string | null;
+
+  init: () => Promise<void>;
+  refreshData: () => Promise<void>;
+  selectScope: (
+    accountId: string | null,
+    folderRole: FolderRole,
+    opts?: { flaggedOnly?: boolean },
+  ) => Promise<void>;
+  setCategory: (category: CategoryFilter) => Promise<void>;
+  setUnreadOnly: (unreadOnly: boolean) => Promise<void>;
+  selectMessage: (id: string) => Promise<void>;
+  toggleMessageUnread: (id: string, nextUnread?: boolean) => Promise<void>;
+  toggleMessageFlagged: (id: string) => Promise<void>;
+  moveMessage: (id: string, targetFolder: FolderRole) => Promise<void>;
+  loadMoreMessages: () => Promise<void>;
+  runSearch: (keyword: string) => Promise<void>;
+  clearSearch: () => void;
+  allowRemoteImagesForMessage: (id: string) => void;
+  setPaneWidths: (sidebarWidth: number, listWidth: number) => void;
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  setDemoMode: (enabled: boolean) => Promise<void>;
+  syncNow: (accountId?: string | null) => Promise<void>;
+  showToast: (msg: string) => void;
+}
+
+const EMPTY_COUNTS: Record<MessageCategory, number> = {
+  primary: 0,
+  transactions: 0,
+  updates: 0,
+  promotions: 0,
+};
+
+export function applyThemeClass(theme: AppSettings['theme']): void {
+  if (typeof document === 'undefined') return;
+  const prefersDark =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+  const shouldDark = theme === 'dark' || (theme === 'system' && prefersDark);
+  document.documentElement.classList.toggle('dark', shouldDark);
+}
+
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+export const useMailStore = create<MailState>((set, get) => ({
+  initialized: false,
+  settings: {
+    theme: 'system',
+    sidebarWidth: 244,
+    listWidth: 356,
+    minimizeToTrayOnClose: true,
+    previewWin11Controls: false,
+    demoMode: false,
+    gmailClientIdConfigured: false,
+    gmailClientIdPreview: null,
+  },
+  accounts: [],
+  folders: [],
+  selectedAccountId: null,
+  selectedFolderRole: 'inbox',
+  selectedCategory: 'all',
+  unreadOnly: false,
+  flaggedOnly: false,
+  searchKeyword: '',
+  searchResults: null,
+  searchLatencyMs: null,
+  messages: [],
+  totalMessages: 0,
+  hasMore: false,
+  categoryCounts: { ...EMPTY_COUNTS },
+  selectedMessageId: null,
+  selectedMessageDetail: null,
+  detailLoading: false,
+  loadingList: false,
+  syncing: false,
+  allowRemoteImagesByMsgId: {},
+  toast: null,
+
+  showToast: (msg: string) => {
+    if (toastTimer) clearTimeout(toastTimer);
+    set({ toast: msg });
+    toastTimer = setTimeout(() => set({ toast: null }), 3500);
+  },
+
+  init: async () => {
+    const settings = await mailApi.getSettings();
+    applyThemeClass(settings.theme);
+    const accounts = await mailApi.accountsList(settings.demoMode);
+    const folders = await mailApi.foldersList(settings.demoMode, null);
+
+    set({
+      initialized: true,
+      settings,
+      accounts,
+      folders,
+    });
+
+    await get().refreshData();
+    const firstId = get().messages[0]?.id ?? null;
+    if (firstId) {
+      await get().selectMessage(firstId);
+    }
+
+    await mailApi.subscribeEvents({
+      onNewMessages: () => {
+        void get().refreshData();
+      },
+      onAuthStatus: (payload) => {
+        set((state) => ({
+          accounts: state.accounts.map((acc) =>
+            acc.id === payload.accountId
+              ? {
+                  ...acc,
+                  syncStatus: payload.syncStatus,
+                  statusDetail: payload.detail,
+                }
+              : acc,
+          ),
+        }));
+      },
+      onOutboxResult: (payload) => {
+        if (payload.status === 'sent') {
+          get().showToast('邮件已投递成功');
+          void get().refreshData();
+        } else if (payload.status === 'failed') {
+          get().showToast(`发信重试中 (${payload.retryCount})：${payload.error ?? '网络异常'}`);
+        }
+      },
+    });
+  },
+
+  refreshData: async () => {
+    const {
+      settings,
+      selectedAccountId,
+      selectedFolderRole,
+      selectedCategory,
+      unreadOnly,
+      flaggedOnly,
+    } = get();
+
+    set({ loadingList: true });
+    try {
+      const [accounts, folders, page] = await Promise.all([
+        mailApi.accountsList(settings.demoMode),
+        mailApi.foldersList(settings.demoMode, null),
+        mailApi.messagesList(
+          {
+            accountId: selectedAccountId,
+            folderRole: selectedFolderRole,
+            category: selectedCategory,
+            unreadOnly,
+            flaggedOnly,
+            limit: 80,
+            offset: 0,
+          },
+          settings.demoMode,
+        ),
+      ]);
+
+      set({
+        accounts,
+        folders,
+        messages: page.items,
+        totalMessages: page.total,
+        categoryCounts: page.categoryCounts,
+        hasMore: page.hasMore,
+        loadingList: false,
+      });
+    } catch (err) {
+      set({ loadingList: false });
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  selectScope: async (accountId, folderRole, opts) => {
+    set({
+      selectedAccountId: accountId,
+      selectedFolderRole: folderRole,
+      flaggedOnly: opts?.flaggedOnly ?? false,
+      searchKeyword: '',
+      searchResults: null,
+      searchLatencyMs: null,
+      selectedMessageId: null,
+      selectedMessageDetail: null,
+    });
+    await get().refreshData();
+    const firstId = get().messages[0]?.id ?? null;
+    if (firstId) {
+      await get().selectMessage(firstId);
+    }
+  },
+
+  setCategory: async (category) => {
+    set({ selectedCategory: category });
+    await get().refreshData();
+  },
+
+  setUnreadOnly: async (unreadOnly) => {
+    set({ unreadOnly });
+    await get().refreshData();
+  },
+
+  selectMessage: async (id) => {
+    const { settings, messages } = get();
+    set({ selectedMessageId: id, detailLoading: true });
+    try {
+      const detail = await mailApi.messageGetDetail(id, settings.demoMode);
+      set({ selectedMessageDetail: detail, detailLoading: false });
+
+      const target = messages.find((m) => m.id === id);
+      if (target?.isUnread) {
+        await mailApi.messageUpdateFlags(id, false, null, settings.demoMode);
+        set((state) => ({
+          messages: state.messages.map((m) =>
+            m.id === id ? { ...m, isUnread: false } : m,
+          ),
+          selectedMessageDetail:
+            state.selectedMessageDetail?.id === id
+              ? { ...state.selectedMessageDetail, isUnread: false }
+              : state.selectedMessageDetail,
+        }));
+        const [accounts, folders] = await Promise.all([
+          mailApi.accountsList(settings.demoMode),
+          mailApi.foldersList(settings.demoMode, null),
+        ]);
+        set({ accounts, folders });
+      }
+    } catch (err) {
+      set({ detailLoading: false });
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  toggleMessageUnread: async (id, nextUnread) => {
+    const { settings, messages } = get();
+    const current = messages.find((m) => m.id === id)?.isUnread ?? false;
+    const targetUnread = nextUnread ?? !current;
+    await mailApi.messageUpdateFlags(id, targetUnread, null, settings.demoMode);
+    await get().refreshData();
+    if (get().selectedMessageDetail?.id === id) {
+      set((s) => ({
+        selectedMessageDetail: s.selectedMessageDetail
+          ? { ...s.selectedMessageDetail, isUnread: targetUnread }
+          : null,
+      }));
+    }
+  },
+
+  toggleMessageFlagged: async (id) => {
+    const { settings, messages } = get();
+    const current = messages.find((m) => m.id === id)?.isFlagged ?? false;
+    const nextFlagged = !current;
+    await mailApi.messageUpdateFlags(id, null, nextFlagged, settings.demoMode);
+    set((state) => ({
+      messages: state.messages.map((m) =>
+        m.id === id ? { ...m, isFlagged: nextFlagged } : m,
+      ),
+      selectedMessageDetail:
+        state.selectedMessageDetail?.id === id
+          ? { ...state.selectedMessageDetail, isFlagged: nextFlagged }
+          : state.selectedMessageDetail,
+    }));
+  },
+
+  moveMessage: async (id, targetFolder) => {
+    const { settings } = get();
+    await mailApi.messageMove(id, targetFolder, settings.demoMode);
+    if (get().selectedMessageId === id) {
+      set({ selectedMessageId: null, selectedMessageDetail: null });
+    }
+    await get().refreshData();
+    get().showToast(`已移至${targetFolder === 'trash' ? '废纸篓' : targetFolder === 'archive' ? '归档' : targetFolder}`);
+  },
+
+  loadMoreMessages: async () => {
+    const {
+      settings,
+      selectedAccountId,
+      selectedFolderRole,
+      selectedCategory,
+      unreadOnly,
+      flaggedOnly,
+      messages,
+      hasMore,
+      loadingList,
+    } = get();
+    if (!hasMore || loadingList) return;
+    set({ loadingList: true });
+    try {
+      const page = await mailApi.messagesList(
+        {
+          accountId: selectedAccountId,
+          folderRole: selectedFolderRole,
+          category: selectedCategory,
+          unreadOnly,
+          flaggedOnly,
+          limit: 80,
+          offset: messages.length,
+        },
+        settings.demoMode,
+      );
+      set({
+        messages: [...messages, ...page.items],
+        totalMessages: page.total,
+        hasMore: page.hasMore,
+        loadingList: false,
+      });
+    } catch {
+      set({ loadingList: false });
+    }
+  },
+
+  runSearch: async (keyword) => {
+    const { settings } = get();
+    set({ searchKeyword: keyword });
+    const trimmed = keyword.trim();
+    if (!trimmed) {
+      set({ searchResults: null, searchLatencyMs: null });
+      return;
+    }
+    const t0 = performance.now();
+    const results = await mailApi.messagesSearch(trimmed, 100, settings.demoMode);
+    const dt = Math.round((performance.now() - t0) * 10) / 10;
+    set({ searchResults: results, searchLatencyMs: dt });
+  },
+
+  clearSearch: () => {
+    set({ searchKeyword: '', searchResults: null, searchLatencyMs: null });
+  },
+
+  allowRemoteImagesForMessage: (id) => {
+    set((state) => ({
+      allowRemoteImagesByMsgId: { ...state.allowRemoteImagesByMsgId, [id]: true },
+    }));
+  },
+
+  setPaneWidths: (sidebarWidth, listWidth) => {
+    const clampedSidebar = Math.max(180, Math.min(340, Math.round(sidebarWidth)));
+    const clampedList = Math.max(260, Math.min(520, Math.round(listWidth)));
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        sidebarWidth: clampedSidebar,
+        listWidth: clampedList,
+      },
+    }));
+    void mailApi.updateSettings({
+      sidebarWidth: clampedSidebar,
+      listWidth: clampedList,
+    });
+  },
+
+  updateSettings: async (patch) => {
+    const next = await mailApi.updateSettings(patch);
+    applyThemeClass(next.theme);
+    set({ settings: next });
+  },
+
+  setDemoMode: async (enabled) => {
+    await get().updateSettings({ demoMode: enabled });
+    set({
+      selectedAccountId: null,
+      selectedFolderRole: 'inbox',
+      selectedCategory: 'all',
+      selectedMessageId: null,
+      selectedMessageDetail: null,
+    });
+    await get().refreshData();
+    const firstId = get().messages[0]?.id ?? null;
+    if (firstId) {
+      await get().selectMessage(firstId);
+    }
+  },
+
+  syncNow: async (accountId = null) => {
+    const { settings } = get();
+    set({ syncing: true });
+    try {
+      await mailApi.accountSyncNow(accountId ?? null, settings.demoMode);
+      await get().refreshData();
+      get().showToast('同步完成');
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      set({ syncing: false });
+    }
+  },
+}));

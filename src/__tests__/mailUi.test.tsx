@@ -8,7 +8,7 @@ import {
   prepareMailHtmlForIframe,
 } from '../utils/sanitizeMailHtml';
 
-describe('MacMail Milestone 1 & Privacy Sanitizer', () => {
+describe('openMail Milestone 1 & Privacy Sanitizer', () => {
   beforeEach(() => {
     localStorage.clear();
     mailApi.resetDemoSandbox();
@@ -26,7 +26,7 @@ describe('MacMail Milestone 1 & Privacy Sanitizer', () => {
     expect(useMailStore.getState().settings.listWidth).toBe(520);
 
     // Verify localStorage persistence
-    const raw = JSON.parse(localStorage.getItem('macmail.settings.v1') || '{}');
+    const raw = JSON.parse(localStorage.getItem('openmail.settings.v1') || '{}');
     expect(raw.sidebarWidth).toBe(180);
     expect(raw.listWidth).toBe(520);
   });

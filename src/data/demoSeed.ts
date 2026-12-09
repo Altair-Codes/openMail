@@ -104,7 +104,7 @@ export function createDemoAccounts(): AccountSummary[] {
       smtpPort: 587,
       proxyUrl: null,
       autoAppendSent: false,
-      signature: 'Sent from MacMail\nhttps://example.com',
+      signature: 'Sent from openMail\nhttps://example.com',
       colorHex: '#007aff',
       syncStatus: 'online',
       lastSyncAt: nowSec - 120,
@@ -180,7 +180,7 @@ export function createDemoAccounts(): AccountSummary[] {
       smtpPort: 465,
       proxyUrl: null,
       autoAppendSent: true,
-      signature: 'MacMail Design Studio\n商务合作 & 品牌视觉',
+      signature: 'openMail Design Studio\n商务合作 & 品牌视觉',
       colorHex: '#f59e0b',
       syncStatus: 'reconnecting',
       lastSyncAt: nowSec - 420,
@@ -241,7 +241,7 @@ export function createDemoMessages(): MessageDetail[] {
       accountId,
       folderRole: opts?.folderRole ?? 'inbox',
       uid: 1000 + minsAgo,
-      messageId: `<${id}@macmail.demo>`,
+      messageId: `<${id}@openmail.demo>`,
       threadId: `thread-${id}`,
       category,
       senderName,
@@ -266,7 +266,7 @@ export function createDemoMessages(): MessageDetail[] {
       'primary',
       'Linus Chen',
       'linus.chen@acme.io',
-      'Q4 MacMail 桌面端多账号同步架构评审纪要',
+      'Q4 openMail 桌面端多账号同步架构评审纪要',
       '附件包含最新的 Rust IMAP IDLE 心跳时序图与 SQLCipher 密钥派生说明，请在周五前确认。',
       `
         <div style="font-family: -apple-system, sans-serif; line-height: 1.7; color: #1f2937;">
@@ -281,7 +281,7 @@ export function createDemoMessages(): MessageDetail[] {
           <p style="color:#6b7280;margin-top:20px;">—— Linus Chen</p>
         </div>
       `,
-      'MacMail 桌面端架构评审已整理完成，重点确认凭据永不自动清除、三层加密隔离与 Alt+1~9 跨账号切号发信。',
+      'openMail 桌面端架构评审已整理完成，重点确认凭据永不自动清除、三层加密隔离与 Alt+1~9 跨账号切号发信。',
       12,
       {
         unread: true,
@@ -292,7 +292,7 @@ export function createDemoMessages(): MessageDetail[] {
             messageId: 'msg-1',
             accountId: 'acc-gmail-work',
             partId: '2',
-            filename: 'MacMail_Sync_Architecture_v2.pdf',
+            filename: 'openMail_Sync_Architecture_v2.pdf',
             mimeType: 'application/pdf',
             sizeBytes: 1482900,
             contentId: null,
@@ -332,7 +332,7 @@ export function createDemoMessages(): MessageDetail[] {
             <tr><td style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;">订单编号</td><td style="padding:8px;border:1px solid #e5e7eb;">2026120900812</td></tr>
           </table>
           <img src="https://tracker.aliyun-demo.invalid/open-pixel.gif?id=99182" width="1" height="1" alt="" />
-          <p style="font-size:12px;color:#6b7280;">注：此邮件包含 1x1 远程追踪像素，默认已被 MacMail 本地隐私代理拦截。</p>
+          <p style="font-size:12px;color:#6b7280;">注：此邮件包含 1x1 远程追踪像素，默认已被 openMail 本地隐私代理拦截。</p>
         </div>
       `,
       '订单号 2026120900812 对应的电子发票人民币 ¥1,280.00 已开具完成。',

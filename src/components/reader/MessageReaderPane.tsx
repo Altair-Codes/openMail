@@ -115,7 +115,7 @@ export function MessageReaderPane({
               </div>
               <div>
                 <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
-                  欢迎使用 MacMail
+                  欢迎使用 openMail
                 </h2>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400">
                   本地零明文加密 · 多账号稳定保活 · 远程隐私代理

@@ -34,21 +34,21 @@ pub fn apply_platform_window_style(window: &WebviewWindow) {
 }
 
 pub fn setup_tray(app: &AppHandle) -> AppResult<()> {
-    let show_item = MenuItem::with_id(app, "tray_show", "显示 MacMail 主窗口", true, None::<&str>)
+    let show_item = MenuItem::with_id(app, "tray_show", "显示 openMail 主窗口", true, None::<&str>)
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let compose_item = MenuItem::with_id(app, "tray_compose", "撰写新邮件", true, None::<&str>)
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let sync_item = MenuItem::with_id(app, "tray_sync", "立即同步全部账号", true, None::<&str>)
         .map_err(|e| AppError::Internal(e.to_string()))?;
-    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 MacMail", true, None::<&str>)
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 openMail", true, None::<&str>)
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
     let menu = Menu::with_items(app, &[&show_item, &compose_item, &sync_item, &quit_item])
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
-    let mut builder = TrayIconBuilder::with_id("macmail-tray")
+    let mut builder = TrayIconBuilder::with_id("openmail-tray")
         .menu(&menu)
-        .tooltip("MacMail — 多账号加密邮件客户端")
+        .tooltip("openMail — 多账号加密邮件客户端")
         .show_menu_on_left_click(false);
 
     if let Some(icon) = app.default_window_icon() {
@@ -128,7 +128,7 @@ pub fn open_compose_window(
     }
 
     let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(query.into()))
-        .title("撰写邮件 - MacMail")
+        .title("撰写邮件 - openMail")
         .inner_size(840.0, 660.0)
         .min_inner_size(640.0, 500.0)
         .center()

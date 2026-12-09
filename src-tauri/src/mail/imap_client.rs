@@ -100,9 +100,9 @@ pub async fn open_imap_session(
         // RFC 2971 IMAP ID required by NetEase 163/126 before SELECT/FETCH
         session
             .id([
-                ("name", Some("MacMail")),
+                ("name", Some("openMail")),
                 ("version", Some("0.1.0")),
-                ("vendor", Some("OpenMail")),
+                ("vendor", Some("openMail")),
             ])
             .await
             .map_err(|e| AppError::MailProtocol(format!("发送 163 IMAP ID 握手失败: {e}")))?;

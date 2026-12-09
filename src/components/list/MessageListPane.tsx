@@ -213,7 +213,7 @@ export function MessageListPane({ width }: MessageListPaneProps) {
         {displayMessages.length === 0 && !loadingList ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 text-zinc-400 dark:text-zinc-500">
             <p className="text-sm font-medium">
-              {accounts.length === 0 ? '欢迎使用 MacMail' : '当前视图暂无邮件'}
+              {accounts.length === 0 ? '欢迎使用 openMail' : '当前视图暂无邮件'}
             </p>
             <p className="text-xs mt-1">
               {accounts.length === 0

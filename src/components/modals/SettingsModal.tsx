@@ -348,7 +348,7 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
           {tab === 'oauth' && (
             <div className="space-y-3">
               <div className="p-3 rounded-xl bg-sky-500/8 border border-sky-500/20 text-sky-900 dark:text-sky-200 leading-relaxed">
-                为保证代码库不包含硬编码密钥，Google Desktop OAuth 2.0 凭据支持从构建环境变量（`MACMAIL_GMAIL_CLIENT_ID`）读取，也可在此手动配置并加密存入本地 Keyring。
+                为保证代码库不包含硬编码密钥，Google Desktop OAuth 2.0 凭据支持从构建环境变量（`OPENMAIL_GMAIL_CLIENT_ID`）读取，也可在此手动配置并加密存入本地 Keyring。
               </div>
 
               <div className="text-zinc-500">

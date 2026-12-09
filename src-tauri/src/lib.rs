@@ -122,7 +122,7 @@ pub fn run() {
                 error!("Failed to initialize system tray: {err}");
             }
 
-            info!("MacMail initialized cleanly (SQLCipher + Keyring + mail-img:// ready)");
+            info!("openMail initialized cleanly (SQLCipher + Keyring + mail-img:// ready)");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -149,5 +149,5 @@ pub fn run() {
             commands::window_open_compose,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running MacMail application");
+        .expect("error while running openMail application");
 }

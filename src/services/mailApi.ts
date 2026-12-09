@@ -28,7 +28,7 @@ export function isTauriEnvironment(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-const SETTINGS_STORAGE_KEY = 'macmail.settings.v1';
+const SETTINGS_STORAGE_KEY = 'openmail.settings.v1';
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'system',
@@ -437,7 +437,7 @@ export const mailApi = {
         accountId: payload.accountId,
         folderRole: 'sent',
         uid: Math.floor(Date.now() / 1000),
-        messageId: `<${id}@macmail.demo>`,
+        messageId: `<${id}@openmail.demo>`,
         threadId: null,
         category: 'primary',
         senderName: acc?.displayName ?? 'Me',

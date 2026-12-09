@@ -473,7 +473,7 @@ impl SyncManager {
             .set_attachment_cache_path(attachment_id, &enc_path.to_string_lossy())?;
 
         // Export decrypted copy into Downloads for user opening
-        let download_dir = dirs_download_fallback().join("MacMail Attachments");
+        let download_dir = dirs_download_fallback().join("openMail Attachments");
         std::fs::create_dir_all(&download_dir)?;
         let out_path = download_dir.join(meta.filename.replace(['/', '\\'], "_"));
         std::fs::write(&out_path, payload.as_ref())?;

@@ -174,7 +174,7 @@ pub async fn account_start_gmail_oauth(
         smtp_port: 587,
         proxy_url: clean_proxy,
         auto_append_sent: false,
-        signature: "Sent from MacMail".to_string(),
+        signature: "Sent from openMail".to_string(),
         color_hex: "#4285f4".to_string(),
     })?;
 

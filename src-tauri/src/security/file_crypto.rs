@@ -20,9 +20,9 @@ pub struct FileCrypto {
 
 impl FileCrypto {
     pub fn derive_from_master(master: &MasterKey) -> AppResult<Self> {
-        let hk = Hkdf::<Sha256>::new(Some(b"macmail-salt-v1"), &master.0);
+        let hk = Hkdf::<Sha256>::new(Some(b"openmail-salt-v1"), &master.0);
         let mut subkey = [0u8; 32];
-        hk.expand(b"macmail-file-cache-v1", &mut subkey)
+        hk.expand(b"openmail-file-cache-v1", &mut subkey)
             .map_err(|e| AppError::Crypto(format!("HKDF 派生失败: {e}")))?;
         Ok(Self { subkey })
     }

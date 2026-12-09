@@ -37,7 +37,7 @@ pub async fn run_gmail_loopback_pkce(
 ) -> AppResult<GmailOAuthResult> {
     let client_cfg = vault.load_gmail_oauth_client()?.ok_or_else(|| {
         AppError::OAuth(
-            "未配置 Gmail OAuth2 Client ID。请先在「设置 → Gmail OAuth2」中填入或设置环境变量 MACMAIL_GMAIL_CLIENT_ID。"
+            "未配置 Gmail OAuth2 Client ID。请先在「设置 → Gmail OAuth2」中填入或设置环境变量 OPENMAIL_GMAIL_CLIENT_ID。"
                 .to_string(),
         )
     })?;
@@ -115,9 +115,9 @@ pub async fn run_gmail_loopback_pkce(
             }
 
             let html_body = if error.is_some() || code.is_none() {
-                "<html><meta charset='utf-8'><body style='font-family:sans-serif;padding:40px;text-align:center'><h2>授权未完成</h2><p>请返回 MacMail 重试。</p></body></html>"
+                "<html><meta charset='utf-8'><body style='font-family:sans-serif;padding:40px;text-align:center'><h2>授权未完成</h2><p>请返回 openMail 重试。</p></body></html>"
             } else {
-                "<html><meta charset='utf-8'><body style='font-family:sans-serif;padding:40px;text-align:center'><h2>Gmail 授权成功</h2><p>您可以关闭此标签页并返回 MacMail。</p></body></html>"
+                "<html><meta charset='utf-8'><body style='font-family:sans-serif;padding:40px;text-align:center'><h2>Gmail 授权成功</h2><p>您可以关闭此标签页并返回 openMail。</p></body></html>"
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

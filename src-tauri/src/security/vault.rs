@@ -7,7 +7,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{AppError, AppResult};
 
-const KEYRING_SERVICE: &str = "macmail.win";
+const KEYRING_SERVICE: &str = "openmail";
 const MASTER_KEY_ACCOUNT: &str = "__master_db_key__";
 const GMAIL_CLIENT_ACCOUNT: &str = "__gmail_oauth_client__";
 
@@ -160,13 +160,13 @@ impl VaultStore for KeyringVault {
             return Ok(Some(parsed));
         }
         // Fallback to optional build-time or runtime environment variables (no hardcoded secret in repo)
-        let env_id = option_env!("MACMAIL_GMAIL_CLIENT_ID")
+        let env_id = option_env!("OPENMAIL_GMAIL_CLIENT_ID")
             .map(|s| s.to_string())
-            .or_else(|| std::env::var("MACMAIL_GMAIL_CLIENT_ID").ok());
+            .or_else(|| std::env::var("OPENMAIL_GMAIL_CLIENT_ID").ok());
         if let Some(client_id) = env_id.filter(|s| !s.trim().is_empty()) {
-            let client_secret = option_env!("MACMAIL_GMAIL_CLIENT_SECRET")
+            let client_secret = option_env!("OPENMAIL_GMAIL_CLIENT_SECRET")
                 .map(|s| s.to_string())
-                .or_else(|| std::env::var("MACMAIL_GMAIL_CLIENT_SECRET").ok())
+                .or_else(|| std::env::var("OPENMAIL_GMAIL_CLIENT_SECRET").ok())
                 .filter(|s| !s.trim().is_empty());
             return Ok(Some(GmailOAuthClientSecret {
                 client_id,

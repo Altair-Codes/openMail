@@ -16,7 +16,7 @@ use crate::security::vault::{AccountSecret, MemoryVault, VaultStore};
 
 fn temp_test_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "macmail-test-{tag}-{}",
+        "openmail-test-{tag}-{}",
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -43,7 +43,7 @@ fn sqlcipher_prevents_plain_sqlite_access_and_hides_plaintext() {
             },
         )
         .unwrap();
-    assert_eq!(cred_key, "macmail.win:acc-test-163");
+    assert_eq!(cred_key, "openmail:acc-test-163");
 
     db.insert_or_update_account(&NewAccountRecord {
         id: "acc-test-163".to_string(),
@@ -118,7 +118,7 @@ fn fts5_search_across_10000_bilingual_messages_under_50ms() {
             let subject = if i == 9_876 {
                 "【电子发票】阿里云 1280 元账单已开具".to_string()
             } else if i == 5_432 {
-                "MacMail Windows 11 Mica 架构评审".to_string()
+                "openMail Windows 11 Mica 架构评审".to_string()
             } else {
                 format!("Weekly Engineering Digest #{i}")
             };
@@ -342,7 +342,7 @@ async fn imap_163_id_handshake_and_incremental_sync_preserves_credentials() {
     let login_pos = cmds.iter().position(|c| c.contains("LOGIN")).unwrap();
     let id_pos = cmds
         .iter()
-        .position(|c| c.contains("ID (\"name\" \"MacMail\""))
+        .position(|c| c.contains("ID (\"name\" \"openMail\""))
         .expect("IMAP ID command must be sent");
     assert!(id_pos > login_pos, "IMAP ID must be sent right after LOGIN");
 
@@ -511,7 +511,7 @@ async fn smtp_router_routes_account_and_appends_to_sent() {
         smtp_port,
         proxy_url: None,
         auto_append_sent: true,
-        signature: "Sent via MacMail".to_string(),
+        signature: "Sent via openMail".to_string(),
         color_hex: "#e11d48".to_string(),
     })
     .unwrap();

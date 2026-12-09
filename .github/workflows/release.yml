@@ -52,7 +52,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: 'MacMail ${{ github.ref_name }}'
+          releaseName: 'openMail ${{ github.ref_name }}'
           releaseBody: 'Automated cross-platform desktop release (Windows & macOS).'
           releaseDraft: false
           prerelease: false

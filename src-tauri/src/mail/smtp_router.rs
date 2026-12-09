@@ -136,7 +136,7 @@ pub fn build_mime_message(
         .parse()
         .map_err(|e| AppError::InvalidInput(format!("发件人地址格式无效: {e}")))?;
 
-    let msg_id = format!("<{}@{}>", uuid::Uuid::new_v4().simple(), account.email.split('@').nth(1).unwrap_or("macmail.local"));
+    let msg_id = format!("<{}@{}>", uuid::Uuid::new_v4().simple(), account.email.split('@').nth(1).unwrap_or("openmail.local"));
     let mut builder = Message::builder()
         .from(from_mb)
         .message_id(Some(msg_id.clone()))
@@ -190,7 +190,7 @@ async fn connect_and_auth_smtp(
     account: &AccountSummary,
     vault: &Arc<dyn VaultStore>,
 ) -> AppResult<AsyncSmtpConnection> {
-    let hello = ClientId::Domain("macmail.local".to_string());
+    let hello = ClientId::Domain("openmail.local".to_string());
     let is_loopback_plain = (account.smtp_host == "127.0.0.1" || account.smtp_host == "localhost")
         && account.smtp_port != 465
         && account.smtp_port != 587;

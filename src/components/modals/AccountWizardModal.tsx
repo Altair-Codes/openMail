@@ -25,7 +25,7 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
   const [smtpPort, setSmtpPort] = useState(465);
   const [proxyUrl, setProxyUrl] = useState('');
   const [autoAppendSent, setAutoAppendSent] = useState(true);
-  const [signature, setSignature] = useState('Sent from MacMail');
+  const [signature, setSignature] = useState('Sent from openMail');
   const [colorHex, setColorHex] = useState('#e11d48');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);

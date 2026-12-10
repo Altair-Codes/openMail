@@ -148,6 +148,24 @@ pub struct AppPasswordAccountInput {
     pub color_hex: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAccountInput {
+    pub account_id: String,
+    pub display_name: String,
+    pub email: String,
+    pub provider: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub proxy_url: Option<String>,
+    pub auto_append_sent: bool,
+    pub signature: String,
+    pub color_hex: String,
+    pub password: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComposeAttachmentInput {

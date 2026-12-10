@@ -12,6 +12,7 @@ use crate::db::repo::{NewAttachmentRecord, NewMessageRecord};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::mail::classifier::classify_message;
+use crate::mail::diagnostics::diagnose_health_error;
 use crate::mail::presets::map_imap_folder_role;
 use crate::mail::proxy_dial::{connect_tcp_with_proxy, connect_tls_with_proxy, MailStream};
 use crate::models::{AccountSummary, EmailParticipant, HealthReport};
@@ -106,6 +107,7 @@ pub async fn open_imap_session(
                 ("name", Some("openMail")),
                 ("version", Some(env!("CARGO_PKG_VERSION"))),
                 ("vendor", Some("openMail")),
+                ("contact", Some("support@openmail.local")),
             ]),
         )
         .await
@@ -127,15 +129,27 @@ fn is_transport_failure_msg(low: &str) -> bool {
         || low.contains("unreachable")
 }
 
+fn is_auth_rejection_msg(low: &str) -> bool {
+    low.contains("authenticationfailed")
+        || low.contains("invalid credentials")
+        || low.contains("login failed")
+        || low.contains("login error")
+        || low.contains("auth failed")
+        || low.contains("invalid login")
+        || low.contains("username and password not accepted")
+        || low.contains("application-specific password")
+        || low.contains("web login required")
+        || low.contains("not enabled")
+        || low.contains("535")
+        || low.contains("授权码")
+}
+
 fn classify_xoauth2_error(msg: &str) -> AppError {
     let low = msg.to_ascii_lowercase();
     if is_transport_failure_msg(&low) {
         return AppError::Network(format!("IMAP XOAUTH2 连接中断: {msg}"));
     }
-    if low.contains("authenticationfailed")
-        || low.contains("invalid credentials")
-        || low.contains("invalid_grant")
-    {
+    if is_auth_rejection_msg(&low) || low.contains("invalid_grant") {
         AppError::OAuth(format!("AUTH_REJECTED: Gmail XOAUTH2 授权被拒绝 ({msg})"))
     } else {
         AppError::MailProtocol(format!("IMAP XOAUTH2 登录失败: {msg}"))
@@ -147,11 +161,10 @@ fn classify_imap_login_error(msg: &str) -> AppError {
     if is_transport_failure_msg(&low) {
         AppError::Network(format!("IMAP 登录网络中断: {msg}"))
     } else if low.contains("unsafe login") {
-        AppError::MailProtocol("网易服务器返回 Unsafe Login，请确认 IMAP ID 握手及授权码状态".to_string())
-    } else if low.contains("authenticationfailed")
-        || low.contains("invalid credentials")
-        || low.contains("login failed")
-    {
+        AppError::OAuth(format!(
+            "AUTH_REJECTED: 网易服务器返回 Unsafe Login，请确认已开启 IMAP 服务并使用客户端授权码 ({msg})"
+        ))
+    } else if is_auth_rejection_msg(&low) {
         AppError::OAuth(format!("AUTH_REJECTED: 账号或授权码被服务端拒绝 ({msg})"))
     } else {
         AppError::MailProtocol(format!("IMAP 登录异常: {msg}"))
@@ -259,7 +272,8 @@ pub async fn test_account_health(
         error_message: if errors.is_empty() {
             None
         } else {
-            Some(errors.join(" | "))
+            let joined = errors.join(" | ");
+            Some(diagnose_health_error(account, &joined))
         },
     }
 }

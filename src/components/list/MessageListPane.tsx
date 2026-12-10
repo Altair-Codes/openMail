@@ -1,11 +1,16 @@
-import { useMemo, useRef } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  Activity,
+  AlertTriangle,
   Bell,
   CheckCheck,
+  ChevronDown,
   Filter,
   Paperclip,
+  RefreshCw,
   ShoppingBag,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Tag,
@@ -13,10 +18,15 @@ import {
 } from 'lucide-react';
 import { usePointerReorder } from '../../hooks/usePointerReorder';
 import { useMailStore } from '../../stores/useMailStore';
-import type { FolderRole, MessageCategory } from '../../types/mail';
+import type { AccountSummary, FolderRole, MessageCategory } from '../../types/mail';
+import { parseAccountDiagnosis } from '../../utils/accountDiagnostics';
 
 interface MessageListPaneProps {
   width: number;
+  onOpenAccountSettings?: (
+    account: AccountSummary,
+    opts?: { autoRunTest?: boolean },
+  ) => void;
 }
 
 const FOLDER_TITLES: Record<FolderRole, string> = {
@@ -79,7 +89,10 @@ function formatRelativeTime(unixSec: number): string {
   return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
-export function MessageListPane({ width }: MessageListPaneProps) {
+export function MessageListPane({
+  width,
+  onOpenAccountSettings,
+}: MessageListPaneProps) {
   const {
     settings,
     accounts,
@@ -104,9 +117,11 @@ export function MessageListPane({ width }: MessageListPaneProps) {
     markAllRead,
     loadMoreMessages,
     reorderCategories,
+    syncNow,
   } = useMailStore();
 
   const parentRef = useRef<HTMLDivElement>(null);
+  const [showRawError, setShowRawError] = useState(false);
 
   const categoryOrder = useMemo(
     () =>
@@ -304,6 +319,95 @@ export function MessageListPane({ width }: MessageListPaneProps) {
           </div>
         )}
       </div>
+
+      {/* Offline / Auth Error Diagnosis Banner for currently selected account */}
+      {searchResults === null &&
+        currentAccount &&
+        (currentAccount.syncStatus === 'offline' ||
+          currentAccount.syncStatus === 'auth_error' ||
+          currentAccount.syncStatus === 'reconnecting') &&
+        (() => {
+          const diag = parseAccountDiagnosis(currentAccount);
+          if (!diag) return null;
+          const isAuth = diag.severity === 'auth';
+          return (
+            <div
+              className={`px-3 py-2.5 border-b text-[11px] space-y-1.5 ${
+                isAuth
+                  ? 'bg-rose-500/10 border-rose-500/20 text-rose-800 dark:text-rose-200'
+                  : 'bg-amber-500/10 border-amber-500/20 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <span>{diag.category}</span>
+                  </div>
+                  <p className="opacity-90 leading-relaxed">{diag.summary}</p>
+                  <div className="text-[10.5px] opacity-75 truncate">
+                    IMAP {currentAccount.imapHost}:{currentAccount.imapPort} · SMTP{' '}
+                    {currentAccount.smtpHost}:{currentAccount.smtpPort} ·{' '}
+                    {currentAccount.proxyUrl ? `代理 ${currentAccount.proxyUrl}` : '直连'}
+                  </div>
+                </div>
+              </div>
+
+              {diag.rawError && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowRawError((v) => !v)}
+                    className="inline-flex items-center gap-0.5 text-[10.5px] opacity-80 hover:opacity-100 underline cursor-pointer"
+                  >
+                    <span>{showRawError ? '收起原始错误' : '查看原始错误'}</span>
+                    <ChevronDown
+                      className={`w-3 h-3 transition-transform ${showRawError ? 'rotate-180' : ''}`}
+                    />
+                  </button>
+                  {showRawError && (
+                    <pre className="mt-1 p-1.5 rounded bg-black/5 dark:bg-black/30 text-[10px] font-mono whitespace-pre-wrap break-all select-text">
+                      {diag.rawError}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                {onOpenAccountSettings && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAccountSettings(currentAccount)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/80 dark:bg-zinc-900/70 border border-black/10 dark:border-white/12 hover:bg-white dark:hover:bg-zinc-900 font-medium cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                      <span>编辑核对</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenAccountSettings(currentAccount, { autoRunTest: true })
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/80 dark:bg-zinc-900/70 border border-black/10 dark:border-white/12 hover:bg-white dark:hover:bg-zinc-900 font-medium cursor-pointer"
+                    >
+                      <Activity className="w-3 h-3" />
+                      <span>连通性体检</span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void syncNow(currentAccount.id)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/80 dark:bg-zinc-900/70 border border-black/10 dark:border-white/12 hover:bg-white dark:hover:bg-zinc-900 font-medium cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>立即重试</span>
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
       {/* Virtualized Message List */}
       <div

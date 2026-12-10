@@ -8,7 +8,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AccountSummary, AppSettings, AttachmentMeta, ComposeAttachmentInput, EmailParticipant,
     FolderSummary, MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary, OutboxItem,
-    PagedMessages, SendEmailInput, WindowBoundsState,
+    PagedMessages, SendEmailInput, UpdateAccountInput, WindowBoundsState,
 };
 use crate::security::file_crypto::FileCrypto;
 
@@ -206,6 +206,126 @@ impl Database {
             "UPDATE accounts SET signature = ?1 WHERE id = ?2",
             params![signature, account_id],
         )?;
+        Ok(())
+    }
+
+    pub fn update_account(
+        &self,
+        input: &UpdateAccountInput,
+        next_auth_type: Option<&str>,
+    ) -> AppResult<()> {
+        let conn = self.lock()?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT id FROM accounts WHERE id = ?1",
+                params![input.account_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(AppError::NotFound(format!("未找到账号 {}", input.account_id)));
+        }
+
+        let clean_email = input.email.trim();
+        let conflict: Option<String> = conn
+            .query_row(
+                "SELECT id FROM accounts WHERE lower(email) = lower(?1) AND id != ?2 LIMIT 1",
+                params![clean_email, input.account_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if conflict.is_some() {
+            return Err(AppError::InvalidInput(format!(
+                "邮箱地址 {clean_email} 已被其他账号使用"
+            )));
+        }
+
+        let clean_display = if input.display_name.trim().is_empty() {
+            clean_email
+                .split('@')
+                .next()
+                .unwrap_or(clean_email)
+                .to_string()
+        } else {
+            input.display_name.trim().to_string()
+        };
+        let clean_proxy = input
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(auth_type) = next_auth_type {
+            conn.execute(
+                "
+                UPDATE accounts SET
+                  display_name = ?1,
+                  email = ?2,
+                  provider = ?3,
+                  auth_type = ?4,
+                  imap_host = ?5,
+                  imap_port = ?6,
+                  smtp_host = ?7,
+                  smtp_port = ?8,
+                  proxy_url = ?9,
+                  auto_append_sent = ?10,
+                  signature = ?11,
+                  color_hex = ?12,
+                  sync_status = 'syncing',
+                  status_detail = '配置已更新，正在重新连接...'
+                WHERE id = ?13
+                ",
+                params![
+                    clean_display,
+                    clean_email,
+                    input.provider.trim(),
+                    auth_type,
+                    input.imap_host.trim(),
+                    input.imap_port as i64,
+                    input.smtp_host.trim(),
+                    input.smtp_port as i64,
+                    clean_proxy,
+                    if input.auto_append_sent { 1i64 } else { 0i64 },
+                    input.signature,
+                    input.color_hex.trim(),
+                    input.account_id,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "
+                UPDATE accounts SET
+                  display_name = ?1,
+                  email = ?2,
+                  provider = ?3,
+                  imap_host = ?4,
+                  imap_port = ?5,
+                  smtp_host = ?6,
+                  smtp_port = ?7,
+                  proxy_url = ?8,
+                  auto_append_sent = ?9,
+                  signature = ?10,
+                  color_hex = ?11,
+                  sync_status = 'syncing',
+                  status_detail = '配置已更新，正在重新连接...'
+                WHERE id = ?12
+                ",
+                params![
+                    clean_display,
+                    clean_email,
+                    input.provider.trim(),
+                    input.imap_host.trim(),
+                    input.imap_port as i64,
+                    input.smtp_host.trim(),
+                    input.smtp_port as i64,
+                    clean_proxy,
+                    if input.auto_append_sent { 1i64 } else { 0i64 },
+                    input.signature,
+                    input.color_hex.trim(),
+                    input.account_id,
+                ],
+            )?;
+        }
         Ok(())
     }
 

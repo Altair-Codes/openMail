@@ -18,6 +18,7 @@ import type {
   OutboxItem,
   PagedMessages,
   SendEmailInput,
+  UpdateAccountInput,
 } from '../types/mail';
 import {
   createDemoAccounts,
@@ -293,6 +294,39 @@ export const mailApi = {
       return;
     }
     return invoke<void>('account_update_proxy', { accountId, proxyUrl });
+  },
+
+  async accountUpdate(
+    payload: UpdateAccountInput,
+    demoMode: boolean,
+  ): Promise<AccountSummary> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const target = sb.accounts.find((a) => a.id === payload.accountId);
+      if (!target) {
+        throw new Error(`未找到账号 ${payload.accountId}`);
+      }
+      target.displayName = payload.displayName.trim() || payload.email.split('@')[0];
+      target.email = payload.email.trim();
+      target.provider = payload.provider;
+      target.imapHost = payload.imapHost.trim();
+      target.imapPort = payload.imapPort;
+      target.smtpHost = payload.smtpHost.trim();
+      target.smtpPort = payload.smtpPort;
+      target.proxyUrl = payload.proxyUrl?.trim() ? payload.proxyUrl.trim() : null;
+      target.autoAppendSent = payload.autoAppendSent;
+      target.signature = payload.signature;
+      target.colorHex = payload.colorHex;
+      if (payload.password && payload.password.trim().length > 0) {
+        target.authType = 'app_password';
+      }
+      target.syncStatus = 'online';
+      target.statusDetail = target.proxyUrl
+        ? `IMAP IDLE 已保活 · 代理 ${target.proxyUrl}`
+        : 'IMAP IDLE 已保活 · 直连';
+      return structuredClone(target);
+    }
+    return invoke<AccountSummary>('account_update', { payload });
   },
 
   async accountUpdateSignature(

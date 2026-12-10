@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag name (e.g. v0.1.1)'
+        description: 'Release tag name (e.g. v0.1.2)'
         required: false
-        default: 'v0.1.1'
+        default: 'v0.1.2'
 
 permissions:
   contents: write
@@ -57,10 +57,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENMAIL_GMAIL_CLIENT_ID: ${{ secrets.OPENMAIL_GMAIL_CLIENT_ID }}
           OPENMAIL_GMAIL_CLIENT_SECRET: ${{ secrets.OPENMAIL_GMAIL_CLIENT_SECRET }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.event.inputs.release_tag || github.ref_name }}
           releaseName: 'openMail ${{ github.event.inputs.release_tag || github.ref_name }}'
           releaseBody: 'Automated cross-platform desktop release (Windows & macOS).'
           releaseDraft: false
           prerelease: false
+          includeUpdaterJson: true
           args: ${{ matrix.args }}

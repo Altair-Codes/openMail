@@ -1,5 +1,13 @@
 import { create } from 'zustand';
-import { mailApi } from '../services/mailApi';
+import { isTauriEnvironment, mailApi } from '../services/mailApi';
+import {
+  checkForAppUpdate,
+  FALLBACK_APP_VERSION,
+  getCurrentAppVersion,
+  type PendingAppUpdate,
+  type UpdateDownloadProgress,
+  type UpdateInfo,
+} from '../services/updater';
 import { applyThemeDom, transitionThemeWithErosion } from '../utils/themeTransition';
 import type {
   AccountSummary,
@@ -12,8 +20,23 @@ import type {
   MessageSummary,
 } from '../types/mail';
 
+export type AppUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'installing'
+  | 'up_to_date'
+  | 'error';
+
 interface MailState {
   initialized: boolean;
+  appVersion: string;
+  updateStatus: AppUpdateStatus;
+  availableUpdate: UpdateInfo | null;
+  updateProgress: UpdateDownloadProgress;
+  updateError: string | null;
+  updateProxyUrl: string;
   settings: AppSettings;
   accounts: AccountSummary[];
   folders: FolderSummary[];
@@ -64,6 +87,9 @@ interface MailState {
   setDemoMode: (enabled: boolean) => Promise<void>;
   syncNow: (accountId?: string | null) => Promise<void>;
   showToast: (msg: string) => void;
+  setUpdateProxyUrl: (url: string) => void;
+  checkForUpdate: (opts?: { silent?: boolean; proxy?: string | null }) => Promise<void>;
+  installAvailableUpdate: () => Promise<void>;
 }
 
 const EMPTY_COUNTS: Record<MessageCategory, number> = {
@@ -76,9 +102,32 @@ const EMPTY_COUNTS: Record<MessageCategory, number> = {
 export const applyThemeClass = applyThemeDom;
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingUpdateRef: PendingAppUpdate | null = null;
+let startupUpdateCheckScheduled = false;
+const UPDATE_PROXY_STORAGE_KEY = 'openmail.updateProxy.v1';
+
+function loadStoredUpdateProxy(): string {
+  try {
+    return localStorage.getItem(UPDATE_PROXY_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+const EMPTY_PROGRESS: UpdateDownloadProgress = {
+  downloaded: 0,
+  total: null,
+  percent: null,
+};
 
 export const useMailStore = create<MailState>((set, get) => ({
   initialized: false,
+  appVersion: FALLBACK_APP_VERSION,
+  updateStatus: 'idle',
+  availableUpdate: null,
+  updateProgress: { ...EMPTY_PROGRESS },
+  updateError: null,
+  updateProxyUrl: loadStoredUpdateProxy(),
   settings: {
     theme: 'system',
     sidebarWidth: 268,
@@ -120,13 +169,17 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   init: async () => {
-    const settings = await mailApi.getSettings();
+    const [settings, appVersion] = await Promise.all([
+      mailApi.getSettings(),
+      getCurrentAppVersion(),
+    ]);
     applyThemeClass(settings.theme);
     const accounts = await mailApi.accountsList(settings.demoMode);
     const folders = await mailApi.foldersList(settings.demoMode, null);
 
     set({
       initialized: true,
+      appVersion,
       settings,
       accounts,
       folders,
@@ -134,6 +187,13 @@ export const useMailStore = create<MailState>((set, get) => ({
       selectedMessageId: accounts.length === 0 ? null : get().selectedMessageId,
       selectedMessageDetail: accounts.length === 0 ? null : get().selectedMessageDetail,
     });
+
+    if (isTauriEnvironment() && !startupUpdateCheckScheduled) {
+      startupUpdateCheckScheduled = true;
+      window.setTimeout(() => {
+        void get().checkForUpdate({ silent: true });
+      }, 4000);
+    }
 
     await get().refreshData();
     const firstId = get().messages[0]?.id ?? null;
@@ -506,6 +566,105 @@ export const useMailStore = create<MailState>((set, get) => ({
       get().showToast(err instanceof Error ? err.message : String(err));
     } finally {
       set({ syncing: false });
+    }
+  },
+
+  setUpdateProxyUrl: (url) => {
+    const trimmed = url.trim();
+    try {
+      if (trimmed) {
+        localStorage.setItem(UPDATE_PROXY_STORAGE_KEY, trimmed);
+      } else {
+        localStorage.removeItem(UPDATE_PROXY_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    set({ updateProxyUrl: url });
+  },
+
+  checkForUpdate: async (opts) => {
+    const silent = Boolean(opts?.silent);
+    const currentStatus = get().updateStatus;
+    if (currentStatus === 'downloading' || currentStatus === 'installing') {
+      return;
+    }
+
+    set({
+      updateStatus: 'checking',
+      updateError: null,
+    });
+
+    try {
+      if (pendingUpdateRef) {
+        await pendingUpdateRef.close().catch(() => {});
+        pendingUpdateRef = null;
+      }
+
+      const proxy = opts?.proxy !== undefined ? opts.proxy : get().updateProxyUrl;
+      const found = await checkForAppUpdate({ proxy });
+      if (!found) {
+        set({
+          updateStatus: 'up_to_date',
+          availableUpdate: null,
+          updateProgress: { ...EMPTY_PROGRESS },
+        });
+        if (!silent) {
+          get().showToast(`当前已是最新版本 v${get().appVersion}`);
+        }
+        return;
+      }
+
+      pendingUpdateRef = found;
+      set({
+        updateStatus: 'available',
+        availableUpdate: {
+          version: found.version,
+          currentVersion: found.currentVersion,
+          date: found.date,
+          body: found.body,
+        },
+        updateProgress: { ...EMPTY_PROGRESS },
+      });
+      if (!silent) {
+        get().showToast(`发现新版本 v${found.version}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (silent) {
+        set({ updateStatus: 'idle', updateError: null });
+      } else {
+        set({ updateStatus: 'error', updateError: msg });
+        get().showToast(`检查更新失败：${msg}`);
+      }
+    }
+  },
+
+  installAvailableUpdate: async () => {
+    const target = pendingUpdateRef;
+    if (!target) {
+      await get().checkForUpdate({ silent: false });
+      return;
+    }
+    set({
+      updateStatus: 'downloading',
+      updateError: null,
+      updateProgress: { downloaded: 0, total: null, percent: 0 },
+    });
+    try {
+      await target.downloadAndInstall((progress) => {
+        set({
+          updateStatus: progress.percent === 100 ? 'installing' : 'downloading',
+          updateProgress: progress,
+        });
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set({
+        updateStatus: 'error',
+        updateError: msg,
+      });
+      get().showToast(`安装更新失败：${msg}`);
     }
   },
 }));

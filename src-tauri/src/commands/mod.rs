@@ -16,7 +16,7 @@ use crate::mail::smtp_router::OutboxRouter;
 use crate::models::{
     AccountSummary, AppPasswordAccountInput, AppSettings, FolderSummary, HealthReport,
     MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages,
-    SendEmailInput,
+    SendEmailInput, UpdateAccountInput,
 };
 use crate::platform::window::open_compose_window;
 use crate::security::file_crypto::FileCrypto;
@@ -92,14 +92,50 @@ pub async fn folders_list(
     state.db.list_folders(account_id.as_deref())
 }
 
+fn normalize_and_validate_proxy_url(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| AppError::InvalidInput(format!("独立代理 URL 无效: {e}")))?;
+    if !matches!(parsed.scheme(), "socks5" | "socks5h" | "http" | "https") {
+        return Err(AppError::InvalidInput(format!(
+            "不支持的代理协议 '{}://'，仅支持 socks5:// 或 http://",
+            parsed.scheme()
+        )));
+    }
+    if parsed.host_str().is_none() || parsed.port_or_known_default().is_none() {
+        return Err(AppError::InvalidInput(
+            "独立代理缺少有效的主机或端口号（如 socks5://127.0.0.1:7890）".to_string(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn sanitize_app_password(provider: &str, raw: &str) -> String {
+    if provider == "gmail" {
+        raw.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
 #[tauri::command]
 pub async fn account_add_app_password(
     state: State<'_, AppState>,
     payload: AppPasswordAccountInput,
 ) -> AppResult<AccountSummary> {
-    if payload.email.trim().is_empty() || payload.password.trim().is_empty() {
+    let clean_password = sanitize_app_password(&payload.provider, &payload.password);
+    if payload.email.trim().is_empty() || clean_password.is_empty() {
         return Err(AppError::InvalidInput("邮箱与授权码不能为空".to_string()));
     }
+    if payload.imap_host.trim().is_empty() || payload.smtp_host.trim().is_empty() {
+        return Err(AppError::InvalidInput("IMAP / SMTP 服务器地址不能为空".to_string()));
+    }
+    if payload.imap_port == 0 || payload.smtp_port == 0 {
+        return Err(AppError::InvalidInput("IMAP / SMTP 端口无效".to_string()));
+    }
+    let clean_proxy = normalize_and_validate_proxy_url(payload.proxy_url.as_deref())?;
 
     let account_id = state
         .db
@@ -110,7 +146,7 @@ pub async fn account_add_app_password(
     let cred_key = state.vault.save_account_secret(
         &account_id,
         &AccountSecret {
-            password: Some(payload.password),
+            password: Some(clean_password),
             access_token: None,
             refresh_token: None,
             expires_at: None,
@@ -128,7 +164,7 @@ pub async fn account_add_app_password(
         imap_port: payload.imap_port,
         smtp_host: payload.smtp_host.trim().to_string(),
         smtp_port: payload.smtp_port,
-        proxy_url: payload.proxy_url.filter(|s| !s.trim().is_empty()),
+        proxy_url: clean_proxy,
         auto_append_sent: payload.auto_append_sent,
         signature: payload.signature,
         color_hex: payload.color_hex,
@@ -199,6 +235,45 @@ pub async fn accounts_reorder(
 }
 
 #[tauri::command]
+pub async fn account_update(
+    state: State<'_, AppState>,
+    mut payload: UpdateAccountInput,
+) -> AppResult<AccountSummary> {
+    if payload.email.trim().is_empty() {
+        return Err(AppError::InvalidInput("邮箱地址不能为空".to_string()));
+    }
+    if payload.imap_host.trim().is_empty() || payload.smtp_host.trim().is_empty() {
+        return Err(AppError::InvalidInput("IMAP / SMTP 服务器地址不能为空".to_string()));
+    }
+    if payload.imap_port == 0 || payload.smtp_port == 0 {
+        return Err(AppError::InvalidInput("IMAP / SMTP 端口号无效".to_string()));
+    }
+    payload.proxy_url = normalize_and_validate_proxy_url(payload.proxy_url.as_deref())?;
+
+    let mut next_auth_type: Option<&str> = None;
+    if let Some(raw_pwd) = payload.password.as_deref() {
+        let clean_pwd = sanitize_app_password(&payload.provider, raw_pwd);
+        if !clean_pwd.is_empty() {
+            state.vault.save_account_secret(
+                &payload.account_id,
+                &AccountSecret {
+                    password: Some(clean_pwd),
+                    access_token: None,
+                    refresh_token: None,
+                    expires_at: None,
+                },
+            )?;
+            next_auth_type = Some("app_password");
+        }
+    }
+
+    state.db.update_account(&payload, next_auth_type)?;
+    let updated = state.db.get_account(&payload.account_id)?;
+    state.sync_manager.start_or_restart_worker(updated.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
 pub async fn account_update_proxy(
     state: State<'_, AppState>,
     account_id: String,
@@ -236,7 +311,11 @@ pub async fn account_test_connection(
     account_id: String,
 ) -> AppResult<HealthReport> {
     let account = state.db.get_account(&account_id)?;
-    Ok(test_account_health(&account, &state.vault).await)
+    let report = test_account_health(&account, &state.vault).await;
+    if report.ok {
+        state.sync_manager.trigger_sync_now(Some(&account_id));
+    }
+    Ok(report)
 }
 
 #[tauri::command]
@@ -406,5 +485,11 @@ pub async fn window_set_theme(app: AppHandle, theme: String) -> AppResult<()> {
             let _ = window_vibrancy::apply_mica(&win, dark_opt);
         }
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn app_prepare_relaunch() -> AppResult<()> {
+    crate::platform::window::QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }

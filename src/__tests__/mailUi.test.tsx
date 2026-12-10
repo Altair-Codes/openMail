@@ -1,9 +1,11 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import { ComposeWindow } from '../components/compose/ComposeWindow';
+import { TitleBar } from '../components/layout/TitleBar';
 import { MessageListPane } from '../components/list/MessageListPane';
 import { AccountWizardModal } from '../components/modals/AccountWizardModal';
+import { SettingsModal } from '../components/modals/SettingsModal';
 import { AccountSidebar } from '../components/sidebar/AccountSidebar';
 import { mailApi } from '../services/mailApi';
 import { useMailStore } from '../stores/useMailStore';
@@ -29,6 +31,9 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       selectedMessageDetail: null,
       searchKeyword: '',
       searchResults: null,
+      updateStatus: 'idle',
+      availableUpdate: null,
+      updateError: null,
     });
   });
 
@@ -340,5 +345,160 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       'https://avatars.githubusercontent.com/u/54536011?s=96&v=4',
     );
     expect(demoImgs[1].getAttribute('referrerpolicy')).toBe('no-referrer');
+  });
+
+  it('clears previous inputs when switching providers or reopening AccountWizardModal and avoids dead default 7890 proxy', () => {
+    const { rerender } = render(<AccountWizardModal open onClose={() => {}} />);
+
+    const nameInput = screen.getByPlaceholderText('例如：网易主号') as HTMLInputElement;
+    const emailInput = screen.getByPlaceholderText('name@163.com') as HTMLInputElement;
+    const pwdInput = screen.getByPlaceholderText(
+      '输入 16 位授权码或 Apple 应用专用密码',
+    ) as HTMLInputElement;
+
+    fireEvent.change(nameInput, { target: { value: '我的163邮箱' } });
+    fireEvent.change(emailInput, { target: { value: '13069567633@163.com' } });
+    fireEvent.change(pwdInput, { target: { value: 'AUTH_CODE_123456' } });
+
+    // Switch to Gmail -> proxy should stay empty, and switching to App Password mode should be clean
+    fireEvent.click(screen.getByRole('button', { name: 'Gmail' }));
+    const oauthProxyInput = screen.getByPlaceholderText(
+      '留空直连，或填写 socks5://127.0.0.1:7890 / http://127.0.0.1:7890',
+    ) as HTMLInputElement;
+    expect(oauthProxyInput.value).toBe('');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Google 应用专用密码 (16位)' }));
+    expect((screen.getByPlaceholderText('例如：网易主号') as HTMLInputElement).value).toBe('');
+    expect((screen.getByPlaceholderText('name@gmail.com') as HTMLInputElement).value).toBe('');
+    expect(
+      (screen.getByPlaceholderText('输入 Google 账号生成的 16 位应用专用密码') as HTMLInputElement)
+        .value,
+    ).toBe('');
+
+    // Reopen modal -> everything resets cleanly back to empty
+    fireEvent.change(screen.getByPlaceholderText('name@gmail.com'), {
+      target: { value: 'stale@gmail.com' },
+    });
+    rerender(<AccountWizardModal open={false} onClose={() => {}} />);
+    rerender(<AccountWizardModal open onClose={() => {}} />);
+    expect((screen.getByPlaceholderText('例如：网易主号') as HTMLInputElement).value).toBe('');
+    expect((screen.getByPlaceholderText('name@163.com') as HTMLInputElement).value).toBe('');
+  });
+
+  it('supports right-click context menu and diagnosis banner for offline accounts', () => {
+    const onSelectSettings = vi.fn();
+    useMailStore.setState({
+      selectedAccountId: 'acc-g1',
+      accounts: [
+        {
+          id: 'acc-g1',
+          displayName: 'Google Main',
+          email: 'user1@gmail.com',
+          provider: 'gmail',
+          authType: 'app_password',
+          imapHost: 'imap.gmail.com',
+          imapPort: 993,
+          smtpHost: 'smtp.gmail.com',
+          smtpPort: 587,
+          proxyUrl: 'socks5://127.0.0.1:7890',
+          autoAppendSent: false,
+          signature: 'Sent from openMail',
+          colorHex: '#4285f4',
+          syncStatus: 'offline',
+          lastSyncAt: null,
+          statusDetail:
+            '【代理端口未开启】无法连接配置的代理 socks5://127.0.0.1:7890（每 15s 心跳检测恢复 · 原始错误：Connection refused）',
+          unreadCount: 0,
+        },
+      ],
+    });
+
+    render(
+      <div className="flex">
+        <AccountSidebar
+          width={260}
+          onOpenAddAccount={() => {}}
+          onSelectAccountSettings={onSelectSettings}
+        />
+        <MessageListPane width={376} onOpenAccountSettings={onSelectSettings} />
+      </div>,
+    );
+
+    expect(screen.getByText('代理端口未开启 · 点击核对')).toBeInTheDocument();
+    expect(screen.getByText('代理端口未开启')).toBeInTheDocument();
+
+    fireEvent.contextMenu(screen.getByText('user1@gmail.com'));
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: '一键连通性体检' }));
+    expect(onSelectSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'acc-g1' }),
+      { autoRunTest: true },
+    );
+  });
+
+  it('edits full account settings in SettingsModal without losing draft on background refresh and uses zero-width splitters in App', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    const target = useMailStore.getState().accounts[0];
+    render(<SettingsModal open initialAccount={target} onClose={() => {}} />);
+
+    const displayNameInput = screen.getByDisplayValue(target.displayName) as HTMLInputElement;
+    fireEvent.change(displayNameInput, { target: { value: 'Edited Work Account' } });
+
+    // Simulate background status refresh updating store.accounts -> draft must stay intact
+    useMailStore.setState((s) => ({
+      accounts: s.accounts.map((a) =>
+        a.id === target.id ? { ...a, statusDetail: '心跳刷新' } : a,
+      ),
+    }));
+    expect(displayNameInput.value).toBe('Edited Work Account');
+
+    fireEvent.click(screen.getByRole('button', { name: '保存并重连' }));
+    await waitFor(() => {
+      expect(
+        useMailStore.getState().accounts.find((a) => a.id === target.id)?.displayName,
+      ).toBe('Edited Work Account');
+    });
+
+    const { container } = render(<App />);
+    await waitFor(() => {
+      const separators = container.querySelectorAll('[role="separator"]');
+      expect(separators.length).toBeGreaterThan(0);
+      for (const sep of separators) {
+        expect(sep.parentElement?.className).toContain('w-0');
+      }
+    });
+  });
+
+  it('renders available update badge in TitleBar and updater controls in SettingsModal', () => {
+    useMailStore.setState({
+      appVersion: '0.1.2',
+      updateStatus: 'available',
+      availableUpdate: {
+        version: '0.1.3',
+        currentVersion: '0.1.2',
+        body: '修复若干同步稳定性问题',
+      },
+    });
+
+    const onOpenSettings = vi.fn();
+    render(
+      <div>
+        <TitleBar onOpenSettings={onOpenSettings} onOpenAddAccount={() => {}} />
+        <SettingsModal open initialAccount={null} onClose={() => {}} />
+      </div>,
+    );
+
+    const pill = screen.getByRole('button', { name: '新版本 v0.1.3' });
+    expect(pill).toBeInTheDocument();
+    fireEvent.click(pill);
+    expect(onOpenSettings).toHaveBeenCalled();
+
+    expect(screen.getByText('软件更新 (GitHub Release)')).toBeInTheDocument();
+    expect(screen.getByText('v0.1.2')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '立即下载并重启更新' }),
+    ).toBeInTheDocument();
   });
 });

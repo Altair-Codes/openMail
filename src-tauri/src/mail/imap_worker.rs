@@ -11,6 +11,7 @@ use tracing::{info, warn};
 
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
+use crate::mail::diagnostics::{diagnose_sync_error, format_diagnosis_detail, DiagnosisStatus};
 use crate::mail::imap_client::{
     discover_and_store_folders, open_imap_session, parse_and_store_raw_email, ImapSession,
     ParseEmailInput,
@@ -25,12 +26,6 @@ const IDLE_HEARTBEAT_SECS: u64 = 60;
 const IDLE_IO_TIMEOUT_SECS: u64 = 12;
 const OFFLINE_HEARTBEAT_SECS: u64 = 15;
 const HEARTBEAT_PROBE_TIMEOUT_SECS: u64 = 5;
-
-enum SyncFailureKind {
-    HardAuth,
-    NetworkOffline,
-    TransientProtocol,
-}
 
 enum BgJoinHandle {
     Tokio(JoinHandle<()>),
@@ -224,13 +219,13 @@ impl SyncManager {
                     consecutive_failures = 0;
                 }
                 Err(err) => {
-                    let err_msg = err.to_string();
-                    // Only explicit auth rejection / invalid_grant flags auth_error; NEVER delete credentials!
-                    match classify_sync_error(&err) {
-                        SyncFailureKind::HardAuth => {
+                    let hb_secs = self.heartbeat_interval.as_secs().max(1);
+                    let diag = diagnose_sync_error(&account, &err, consecutive_failures, hb_secs);
+                    let detail = format_diagnosis_detail(&diag, hb_secs);
+                    match diag.status {
+                        DiagnosisStatus::AuthError => {
                             consecutive_failures = 0;
-                            let detail = format!("授权需要确认（本地凭据已安全保留）: {err_msg}");
-                            warn!("Account {} auth error: {}", account.email, err_msg);
+                            warn!("Account {} auth error: {}", account.email, detail);
                             self.emit_status(&account_id, "auth_error", Some(&detail), None);
 
                             tokio::select! {
@@ -241,53 +236,44 @@ impl SyncManager {
                                 _ = sync_now_rx.changed() => {}
                             }
                         }
-                        kind => {
+                        DiagnosisStatus::Reconnecting => {
                             consecutive_failures = consecutive_failures.saturating_add(1);
-                            let enter_offline = matches!(kind, SyncFailureKind::NetworkOffline)
-                                || consecutive_failures >= 2;
+                            warn!("Account {} transient sync error: {}", account.email, detail);
+                            self.emit_status(&account_id, "reconnecting", Some(&detail), None);
 
-                            if !enter_offline {
-                                let detail = format!("网络波动，2s 后尝试重连（凭据保留）: {err_msg}");
-                                warn!("Account {} transient sync error: {}", account.email, err_msg);
-                                self.emit_status(&account_id, "reconnecting", Some(&detail), None);
-
-                                tokio::select! {
-                                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                                    _ = cancel_rx.changed() => {
-                                        if *cancel_rx.borrow() { break; }
-                                    }
-                                    _ = sync_now_rx.changed() => {}
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                _ = cancel_rx.changed() => {
+                                    if *cancel_rx.borrow() { break; }
                                 }
-                            } else {
-                                let hb_secs = self.heartbeat_interval.as_secs().max(1);
-                                let detail = format!(
-                                    "离线 · 网络或代理不可达，每 {hb_secs}s 心跳检测恢复: {err_msg}"
-                                );
-                                warn!(
-                                    "Account {} offline (heartbeat every {}s): {}",
-                                    account.email, hb_secs, err_msg
-                                );
-                                self.emit_status(&account_id, "offline", Some(&detail), None);
-
-                                let recovered = self
-                                    .wait_for_network_recovery(
-                                        &account,
-                                        &mut cancel_rx,
-                                        &mut sync_now_rx,
-                                    )
-                                    .await;
-                                if !recovered {
-                                    break;
-                                }
-                                consecutive_failures = 0;
-                                self.wake_outbox();
-                                self.emit_status(
-                                    &account_id,
-                                    "syncing",
-                                    Some("心跳检测到网络已恢复，正在重连并同步..."),
-                                    None,
-                                );
+                                _ = sync_now_rx.changed() => {}
                             }
+                        }
+                        DiagnosisStatus::Offline => {
+                            warn!(
+                                "Account {} offline (heartbeat every {}s): {}",
+                                account.email, hb_secs, detail
+                            );
+                            self.emit_status(&account_id, "offline", Some(&detail), None);
+
+                            let recovered = self
+                                .wait_for_network_recovery(
+                                    &account,
+                                    &mut cancel_rx,
+                                    &mut sync_now_rx,
+                                )
+                                .await;
+                            if !recovered {
+                                break;
+                            }
+                            consecutive_failures = 0;
+                            self.wake_outbox();
+                            self.emit_status(
+                                &account_id,
+                                "syncing",
+                                Some("心跳检测到网络已恢复，正在重连并同步..."),
+                                None,
+                            );
                         }
                     }
                 }
@@ -345,7 +331,7 @@ impl SyncManager {
             if role == "inbox" {
                 inbox_remote = remote.clone();
             }
-            let added = sync_single_folder(
+            match sync_single_folder(
                 &mut session,
                 &self.db,
                 account,
@@ -354,8 +340,17 @@ impl SyncManager {
                 &self.bodies_dir,
                 &self.file_crypto,
             )
-            .await?;
-            self.emit_new_messages(&account.id, role, added);
+            .await
+            {
+                Ok(added) => self.emit_new_messages(&account.id, role, added),
+                Err(err) if role != "inbox" && is_non_fatal_aux_folder_error(&err) => {
+                    warn!(
+                        "Skipping auxiliary folder {}:{} on {}: {}",
+                        role, remote, account.email, err
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
 
         let now = chrono::Utc::now().timestamp();
@@ -419,7 +414,7 @@ impl SyncManager {
                 IdleResponse::NewData(_) | IdleResponse::ManualInterrupt => {
                     self.emit_status(&account.id, "syncing", Some("正在拉取新邮件..."), None);
                     for (remote, role) in &folders {
-                        let added = sync_single_folder(
+                        match sync_single_folder(
                             &mut session,
                             &self.db,
                             account,
@@ -428,8 +423,17 @@ impl SyncManager {
                             &self.bodies_dir,
                             &self.file_crypto,
                         )
-                        .await?;
-                        self.emit_new_messages(&account.id, role, added);
+                        .await
+                        {
+                            Ok(added) => self.emit_new_messages(&account.id, role, added),
+                            Err(err) if role != "inbox" && is_non_fatal_aux_folder_error(&err) => {
+                                warn!(
+                                    "Skipping auxiliary folder {}:{} on {} during incremental sync: {}",
+                                    role, remote, account.email, err
+                                );
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                     let ts = chrono::Utc::now().timestamp();
                     self.emit_status(&account.id, "online", Some("IMAP IDLE 已保活"), Some(ts));
@@ -657,42 +661,20 @@ async fn probe_account_reachability(
     Ok(())
 }
 
-fn classify_sync_error(err: &AppError) -> SyncFailureKind {
-    let msg = err.to_string();
-    if matches!(err, AppError::OAuth(_))
-        && (msg.contains("invalid_grant")
-            || msg.contains("AUTH_REJECTED")
-            || msg.contains("缺少 Gmail OAuth Client ID")
-            || msg.contains("缺少 refresh_token"))
-    {
-        return SyncFailureKind::HardAuth;
+fn is_non_fatal_aux_folder_error(err: &AppError) -> bool {
+    if !matches!(err, AppError::MailProtocol(_)) {
+        return false;
     }
-
-    if matches!(err, AppError::Network(_) | AppError::Io(_)) {
-        return SyncFailureKind::NetworkOffline;
-    }
-
-    let low = msg.to_ascii_lowercase();
-    if low.contains("timed out")
+    let low = err.to_string().to_ascii_lowercase();
+    !(low.contains("unsafe login")
+        || low.contains("timed out")
         || low.contains("超时")
-        || low.contains("connection refused")
-        || low.contains("connection reset")
+        || low.contains("connection")
         || low.contains("broken pipe")
         || low.contains("unexpected eof")
-        || low.contains("network")
-        || low.contains("unreachable")
-        || low.contains("failed to lookup")
-        || low.contains("dns")
-        || low.contains("proxy")
-        || low.contains("代理")
-        || low.contains("tls 握手")
-        || low.contains("连接已断开")
-        || low.contains("连接意外关闭")
-    {
-        return SyncFailureKind::NetworkOffline;
-    }
-
-    SyncFailureKind::TransientProtocol
+        || low.contains("连接")
+        || low.contains("tls")
+        || low.contains("ssl"))
 }
 
 fn dirs_download_fallback() -> PathBuf {

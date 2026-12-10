@@ -138,6 +138,22 @@ export interface AppPasswordAccountInput {
   colorHex: string;
 }
 
+export interface UpdateAccountInput {
+  accountId: string;
+  displayName: string;
+  email: string;
+  provider: MailProvider;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  proxyUrl: string | null;
+  autoAppendSent: boolean;
+  signature: string;
+  colorHex: string;
+  password?: string | null;
+}
+
 export interface ComposeAttachmentInput {
   filename: string;
   mimeType: string;

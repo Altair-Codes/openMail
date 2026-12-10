@@ -1,26 +1,50 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  ArrowDownToLine,
   CheckCircle2,
+  ChevronDown,
   Database,
+  ExternalLink,
+  Eye,
+  EyeOff,
   Globe,
   Key,
+  Loader2,
+  RefreshCw,
   ShieldAlert,
   Trash2,
   X,
 } from 'lucide-react';
+import { PROVIDER_PRESETS } from '../../data/demoSeed';
 import { mailApi } from '../../services/mailApi';
 import { useMailStore } from '../../stores/useMailStore';
-import type { AccountSummary, HealthReport } from '../../types/mail';
+import type { AccountSummary, HealthReport, MailProvider } from '../../types/mail';
+import { openExternalUrl, parseAccountDiagnosis } from '../../utils/accountDiagnostics';
 
 interface SettingsModalProps {
   open: boolean;
   initialAccount: AccountSummary | null;
+  autoRunTest?: boolean;
   onClose: () => void;
 }
 
-export function SettingsModal({ open, initialAccount, onClose }: SettingsModalProps) {
+const COLORS = ['#007aff', '#3b82f6', '#e11d48', '#10b981', '#8b5cf6', '#f59e0b'];
+
+export function SettingsModal({
+  open,
+  initialAccount,
+  autoRunTest = false,
+  onClose,
+}: SettingsModalProps) {
   const {
+    appVersion,
+    updateStatus,
+    availableUpdate,
+    updateProgress,
+    updateError,
+    updateProxyUrl,
     settings,
     accounts,
     updateSettings,
@@ -28,6 +52,9 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
     setDemoMode,
     refreshData,
     showToast,
+    setUpdateProxyUrl,
+    checkForUpdate,
+    installAvailableUpdate,
   } = useMailStore();
 
   const [tab, setTab] = useState<'general' | 'accounts' | 'oauth'>(
@@ -36,70 +63,231 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
   const [selectedAccId, setSelectedAccId] = useState<string>(
     initialAccount?.id ?? accounts[0]?.id ?? '',
   );
+
+  // Full editable account form states
+  const [displayNameInput, setDisplayNameInput] = useState('');
+  const [emailInput, setEmailInput] = useState('');
+  const [providerInput, setProviderInput] = useState<MailProvider>('netease163');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showFallbackAppPwd, setShowFallbackAppPwd] = useState(false);
+  const [imapHostInput, setImapHostInput] = useState('');
+  const [imapPortInput, setImapPortInput] = useState(993);
+  const [smtpHostInput, setSmtpHostInput] = useState('');
+  const [smtpPortInput, setSmtpPortInput] = useState(465);
   const [proxyInput, setProxyInput] = useState('');
+  const [autoAppendSentInput, setAutoAppendSentInput] = useState(true);
+  const [colorHexInput, setColorHexInput] = useState('#007aff');
   const [signatureInput, setSignatureInput] = useState('');
+
   const [healthReport, setHealthReport] = useState<HealthReport | null>(null);
   const [testing, setTesting] = useState(false);
+  const [savingAccount, setSavingAccount] = useState(false);
+  const [reauthorizing, setReauthorizing] = useState(false);
+  const [accountErrorMsg, setAccountErrorMsg] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showRawDiagnosis, setShowRawDiagnosis] = useState(false);
 
   const [gmailClientId, setGmailClientId] = useState('');
   const [gmailClientSecret, setGmailClientSecret] = useState('');
 
+  // Track which (open, accountId) was already loaded so background heartbeat refreshes don't wipe user drafts
+  const loadedFormKeyRef = useRef<string | null>(null);
+  const autoTestedKeyRef = useRef<string | null>(null);
+
+  const populateFormFromAccount = useCallback((acc: AccountSummary) => {
+    setDisplayNameInput(acc.displayName);
+    setEmailInput(acc.email);
+    setProviderInput(acc.provider);
+    setPasswordInput('');
+    setShowPassword(false);
+    setShowFallbackAppPwd(false);
+    setImapHostInput(acc.imapHost);
+    setImapPortInput(acc.imapPort);
+    setSmtpHostInput(acc.smtpHost);
+    setSmtpPortInput(acc.smtpPort);
+    setProxyInput(acc.proxyUrl ?? '');
+    setAutoAppendSentInput(acc.autoAppendSent);
+    setColorHexInput(acc.colorHex || '#007aff');
+    setSignatureInput(acc.signature ?? '');
+    setHealthReport(null);
+    setAccountErrorMsg(null);
+    setConfirmDelete(false);
+    setShowRawDiagnosis(false);
+  }, []);
+
   useEffect(() => {
+    if (!open) {
+      loadedFormKeyRef.current = null;
+      autoTestedKeyRef.current = null;
+      return;
+    }
     if (initialAccount) {
       setTab('accounts');
       setSelectedAccId(initialAccount.id);
     }
-  }, [initialAccount]);
+  }, [open, initialAccount]);
 
   useEffect(() => {
+    if (!open) return;
     const acc = accounts.find((a) => a.id === selectedAccId) ?? accounts[0];
-    if (acc) {
+    if (!acc) return;
+    if (acc.id !== selectedAccId) {
       setSelectedAccId(acc.id);
-      setProxyInput(acc.proxyUrl ?? '');
-      setSignatureInput(acc.signature ?? '');
-      setHealthReport(null);
     }
-  }, [selectedAccId, accounts]);
-
-  if (!open) return null;
+    const key = `${open}:${acc.id}`;
+    if (loadedFormKeyRef.current !== key) {
+      loadedFormKeyRef.current = key;
+      populateFormFromAccount(acc);
+    }
+  }, [open, selectedAccId, accounts, populateFormFromAccount]);
 
   const activeAccount = accounts.find((a) => a.id === selectedAccId) ?? null;
 
+  const runHealthTestForId = useCallback(
+    async (accountId: string) => {
+      setTesting(true);
+      setAccountErrorMsg(null);
+      try {
+        const report = await mailApi.accountTestConnection(accountId, settings.demoMode);
+        setHealthReport(report);
+        if (report.ok) {
+          await refreshData();
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setAccountErrorMsg(msg);
+        showToast(msg);
+      } finally {
+        setTesting(false);
+      }
+    },
+    [refreshData, settings.demoMode, showToast],
+  );
+
+  useEffect(() => {
+    if (!open || !autoRunTest || tab !== 'accounts' || !activeAccount) return;
+    const key = `${open}:${activeAccount.id}:autotest`;
+    if (autoTestedKeyRef.current === key) return;
+    autoTestedKeyRef.current = key;
+    void runHealthTestForId(activeAccount.id);
+  }, [open, autoRunTest, tab, activeAccount, runHealthTestForId]);
+
+  if (!open) return null;
+
+  const isFormDirty = activeAccount
+    ? displayNameInput !== activeAccount.displayName ||
+      emailInput !== activeAccount.email ||
+      providerInput !== activeAccount.provider ||
+      imapHostInput !== activeAccount.imapHost ||
+      Number(imapPortInput) !== activeAccount.imapPort ||
+      smtpHostInput !== activeAccount.smtpHost ||
+      Number(smtpPortInput) !== activeAccount.smtpPort ||
+      proxyInput.trim() !== (activeAccount.proxyUrl ?? '') ||
+      autoAppendSentInput !== activeAccount.autoAppendSent ||
+      colorHexInput !== activeAccount.colorHex ||
+      signatureInput !== (activeAccount.signature ?? '') ||
+      passwordInput.trim().length > 0
+    : false;
+
+  const persistAccountChanges = async (): Promise<AccountSummary | null> => {
+    if (!activeAccount) return null;
+    const updated = await mailApi.accountUpdate(
+      {
+        accountId: activeAccount.id,
+        displayName: displayNameInput.trim() || emailInput.trim().split('@')[0],
+        email: emailInput.trim(),
+        provider: providerInput,
+        imapHost: imapHostInput.trim(),
+        imapPort: Number(imapPortInput),
+        smtpHost: smtpHostInput.trim(),
+        smtpPort: Number(smtpPortInput),
+        proxyUrl: proxyInput.trim() || null,
+        autoAppendSent: autoAppendSentInput,
+        signature: signatureInput,
+        colorHex: colorHexInput,
+        password: passwordInput.trim() ? passwordInput : null,
+      },
+      settings.demoMode,
+    );
+    setPasswordInput('');
+    setShowPassword(false);
+    await refreshData();
+    return updated;
+  };
+
   const handleSaveAccountConfig = async () => {
     if (!activeAccount) return;
-    await mailApi.accountUpdateProxy(
-      activeAccount.id,
-      proxyInput.trim() || null,
-      settings.demoMode,
-    );
-    await mailApi.accountUpdateSignature(
-      activeAccount.id,
-      signatureInput,
-      settings.demoMode,
-    );
-    await refreshData();
-    showToast('已更新代理与签名档配置');
+    setAccountErrorMsg(null);
+    setSavingAccount(true);
+    try {
+      await persistAccountChanges();
+      showToast('已保存账号配置并触发重连');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAccountErrorMsg(msg);
+      showToast(msg);
+    } finally {
+      setSavingAccount(false);
+    }
   };
 
   const handleTestAccount = async () => {
     if (!activeAccount) return;
-    setTesting(true);
-    try {
-      const report = await mailApi.accountTestConnection(
-        activeAccount.id,
-        settings.demoMode,
-      );
-      setHealthReport(report);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTesting(false);
+    setAccountErrorMsg(null);
+    if (isFormDirty) {
+      setSavingAccount(true);
+      try {
+        await persistAccountChanges();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setAccountErrorMsg(msg);
+        showToast(msg);
+        setSavingAccount(false);
+        return;
+      } finally {
+        setSavingAccount(false);
+      }
     }
+    await runHealthTestForId(activeAccount.id);
+  };
+
+  const handleReauthorizeGmail = async () => {
+    if (!activeAccount) return;
+    setAccountErrorMsg(null);
+    setReauthorizing(true);
+    try {
+      await mailApi.accountStartGmailOAuth(settings.demoMode, proxyInput.trim() || null);
+      await refreshData();
+      showToast('Gmail OAuth 2.0 重新授权成功');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAccountErrorMsg(msg);
+      showToast(msg);
+    } finally {
+      setReauthorizing(false);
+    }
+  };
+
+  const handleApplyProviderDefaults = () => {
+    const preset = PROVIDER_PRESETS.find((p) => p.provider === providerInput);
+    if (!preset) return;
+    if (preset.imapHost) setImapHostInput(preset.imapHost);
+    setImapPortInput(preset.imapPort);
+    if (preset.smtpHost) setSmtpHostInput(preset.smtpHost);
+    setSmtpPortInput(preset.smtpPort);
+    setAutoAppendSentInput(preset.autoAppendSent);
   };
 
   const handleDeleteAccount = async () => {
     if (!activeAccount) return;
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      return;
+    }
     await mailApi.accountDelete(activeAccount.id, settings.demoMode);
+    setConfirmDelete(false);
+    loadedFormKeyRef.current = null;
     await refreshData();
     showToast(`已移除账号 ${activeAccount.email}`);
   };
@@ -114,6 +302,8 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
     setGmailClientSecret('');
     showToast('Gmail OAuth2 Client 凭据已安全存入系统密钥库');
   };
+
+  const activeDiagnosis = activeAccount ? parseAccountDiagnosis(activeAccount) : null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
@@ -151,7 +341,7 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
           </button>
         </div>
 
-        <div className="p-5 max-h-[75vh] overflow-y-auto mac-scrollbar space-y-4">
+        <div className="p-5 max-h-[78vh] overflow-y-auto mac-scrollbar space-y-4">
           {tab === 'general' && (
             <div className="space-y-4">
               <div className="grid grid-cols-3 gap-2">
@@ -215,6 +405,107 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
                   onChange={(e) => void setDemoMode(e.target.checked)}
                 />
               </div>
+
+              {/* In-app GitHub Release Updater */}
+              <div className="p-3.5 rounded-xl border border-black/8 dark:border-white/10 bg-zinc-50/70 dark:bg-zinc-800/40 space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="font-medium flex items-center gap-1.5">
+                      <ArrowDownToLine className="w-4 h-4 text-[#007aff]" />
+                      <span>软件更新 (GitHub Release)</span>
+                      <span className="px-1.5 py-0.5 rounded bg-black/6 dark:bg-white/10 text-[10.5px] font-mono">
+                        v{appVersion}
+                      </span>
+                    </div>
+                    <p className="text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      {updateStatus === 'checking'
+                        ? '正在连接 GitHub Releases 检查更新...'
+                        : updateStatus === 'up_to_date'
+                          ? `当前 v${appVersion} 已是最新版本`
+                          : updateStatus === 'available' && availableUpdate
+                            ? `检测到新版本 v${availableUpdate.version}（已签名校验，支持应用内热更新重启）`
+                            : updateStatus === 'downloading'
+                              ? `正在下载更新包 (${updateProgress.percent ?? 0}%)...`
+                              : updateStatus === 'installing'
+                                ? '下载完成，正在验证签名并准备重启...'
+                                : updateStatus === 'error' && updateError
+                                  ? `检查或安装更新失败：${updateError}`
+                                  : '推新版本到 GitHub Release 后，可在此直接下载签名包并自动重启升级'}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={
+                      updateStatus === 'checking' ||
+                      updateStatus === 'downloading' ||
+                      updateStatus === 'installing'
+                    }
+                    onClick={() => void checkForUpdate({ silent: false })}
+                    className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-zinc-900 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${updateStatus === 'checking' ? 'animate-spin text-[#007aff]' : ''}`}
+                    />
+                    <span>{updateStatus === 'checking' ? '检查中...' : '检查更新'}</span>
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-zinc-500 mb-1">
+                    更新下载代理（可选，国内直连 GitHub 超时可填如 socks5://127.0.0.1:7890）
+                  </label>
+                  <input
+                    type="text"
+                    value={updateProxyUrl}
+                    onChange={(e) => setUpdateProxyUrl(e.target.value)}
+                    placeholder="留空跟随系统网络；如 socks5://127.0.0.1:7890 或 http://127.0.0.1:7890"
+                    className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                  />
+                </div>
+
+                {availableUpdate && (
+                  <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-emerald-800 dark:text-emerald-200">
+                        可用更新：v{availableUpdate.version}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={
+                          updateStatus === 'downloading' || updateStatus === 'installing'
+                        }
+                        onClick={() => void installAvailableUpdate()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#007aff] hover:bg-[#0066d6] text-white font-medium disabled:opacity-50 cursor-pointer"
+                      >
+                        {(updateStatus === 'downloading' || updateStatus === 'installing') && (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        )}
+                        <span>
+                          {updateStatus === 'downloading'
+                            ? `下载中 ${updateProgress.percent ?? 0}%`
+                            : updateStatus === 'installing'
+                              ? '正在安装重启...'
+                              : '立即下载并重启更新'}
+                        </span>
+                      </button>
+                    </div>
+                    {availableUpdate.body && (
+                      <p className="text-[11px] text-emerald-900/85 dark:text-emerald-200/85 whitespace-pre-wrap leading-relaxed">
+                        {availableUpdate.body}
+                      </p>
+                    )}
+                    {(updateStatus === 'downloading' || updateStatus === 'installing') && (
+                      <div className="h-1.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full bg-[#007aff] transition-all duration-200"
+                          style={{ width: `${updateProgress.percent ?? 15}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -241,16 +532,25 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
                           style={{ backgroundColor: acc.colorHex }}
                         />
                         <span>{acc.displayName}</span>
+                        {(acc.syncStatus === 'offline' || acc.syncStatus === 'auth_error') && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                        )}
                       </button>
                     ))}
                   </div>
 
                   {activeAccount && (
-                    <div className="space-y-3 p-3.5 rounded-xl border border-black/8 dark:border-white/10">
-                      <div className="flex items-center justify-between">
+                    <div className="space-y-3.5 p-4 rounded-xl border border-black/8 dark:border-white/10">
+                      {/* Header + delete */}
+                      <div className="flex items-center justify-between gap-2">
                         <div>
-                          <div className="font-semibold text-sm">{activeAccount.email}</div>
-                          <div className="text-zinc-500">
+                          <div className="font-semibold text-sm flex items-center gap-2">
+                            <span>{activeAccount.email}</span>
+                            <span className="text-[10.5px] font-normal px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/8 text-zinc-500 dark:text-zinc-300">
+                              {activeAccount.authType === 'oauth2' ? 'OAuth 2.0' : '授权码/应用密码'}
+                            </span>
+                          </div>
+                          <div className="text-zinc-500 mt-0.5">
                             IMAP {activeAccount.imapHost}:{activeAccount.imapPort} · SMTP{' '}
                             {activeAccount.smtpHost}:{activeAccount.smtpPort}
                           </div>
@@ -258,54 +558,357 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
                         <button
                           type="button"
                           onClick={() => void handleDeleteAccount()}
-                          className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-rose-600 hover:bg-rose-500/12 cursor-pointer"
+                          className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                            confirmDelete
+                              ? 'bg-rose-600 text-white'
+                              : 'text-rose-600 hover:bg-rose-500/12'
+                          }`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                          <span>移除账号</span>
+                          <span>{confirmDelete ? '确认移除？' : '移除账号'}</span>
                         </button>
                       </div>
 
-                      <div>
-                        <label className="flex items-center gap-1 text-zinc-500 mb-1">
-                          <Globe className="w-3.5 h-3.5" />
-                          <span>该账号独立代理（影响 IMAP / SMTP / OAuth2 / mail-img://）</span>
-                        </label>
-                        <input
-                          type="text"
-                          value={proxyInput}
-                          onChange={(e) => setProxyInput(e.target.value)}
-                          placeholder="留空表示直连；支持 socks5://127.0.0.1:7890 或 http://127.0.0.1:7890"
-                          className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
-                        />
+                      {/* Real-time diagnosis card */}
+                      {activeDiagnosis && (
+                        <div
+                          className={`p-3 rounded-xl border space-y-1.5 ${
+                            activeDiagnosis.severity === 'ok'
+                              ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-800 dark:text-emerald-200'
+                              : activeDiagnosis.severity === 'auth'
+                                ? 'bg-rose-500/10 border-rose-500/25 text-rose-800 dark:text-rose-200'
+                                : 'bg-amber-500/10 border-amber-500/25 text-amber-800 dark:text-amber-200'
+                          }`}
+                        >
+                          <div className="font-semibold flex items-center gap-1.5">
+                            {activeDiagnosis.severity === 'ok' ? (
+                              <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            ) : (
+                              <AlertTriangle className="w-4 h-4 shrink-0" />
+                            )}
+                            <span>
+                              当前状态：{activeDiagnosis.category}
+                            </span>
+                          </div>
+                          <p className="leading-relaxed opacity-90">{activeDiagnosis.summary}</p>
+                          {activeDiagnosis.rawError && (
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() => setShowRawDiagnosis((v) => !v)}
+                                className="inline-flex items-center gap-0.5 text-[11px] underline opacity-80 hover:opacity-100 cursor-pointer"
+                              >
+                                <span>{showRawDiagnosis ? '收起原始错误' : '查看原始错误信息'}</span>
+                                <ChevronDown
+                                  className={`w-3 h-3 transition-transform ${
+                                    showRawDiagnosis ? 'rotate-180' : ''
+                                  }`}
+                                />
+                              </button>
+                              {showRawDiagnosis && (
+                                <pre className="mt-1 p-2 rounded-lg bg-black/5 dark:bg-black/30 text-[10.5px] font-mono whitespace-pre-wrap break-all select-text">
+                                  {activeDiagnosis.rawError}
+                                </pre>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Editable account identity */}
+                      <div className="grid grid-cols-3 gap-2.5">
+                        <div>
+                          <label className="block text-zinc-500 mb-1">显示名称</label>
+                          <input
+                            type="text"
+                            value={displayNameInput}
+                            onChange={(e) => setDisplayNameInput(e.target.value)}
+                            className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-zinc-500 mb-1">邮箱地址</label>
+                          <input
+                            type="email"
+                            value={emailInput}
+                            onChange={(e) => setEmailInput(e.target.value)}
+                            className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-zinc-500">服务商</label>
+                            <button
+                              type="button"
+                              onClick={handleApplyProviderDefaults}
+                              className="text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                            >
+                              套用默认端口
+                            </button>
+                          </div>
+                          <select
+                            value={providerInput}
+                            onChange={(e) => setProviderInput(e.target.value as MailProvider)}
+                            className="w-full h-9 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                          >
+                            {PROVIDER_PRESETS.map((p) => (
+                              <option key={p.provider} value={p.provider}>
+                                {p.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      {/* Credentials update / OAuth re-auth */}
+                      {activeAccount.authType === 'oauth2' ? (
+                        <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-800/70 border border-black/6 dark:border-white/8 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <div className="font-medium">Google OAuth 2.0 授权状态</div>
+                              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                如授权失效或被吊销，可重新唤起浏览器授权；或改用 16 位应用专用密码。
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={reauthorizing}
+                              onClick={() => void handleReauthorizeGmail()}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] disabled:opacity-50 shrink-0 cursor-pointer"
+                            >
+                              {reauthorizing ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-3.5 h-3.5" />
+                              )}
+                              <span>重新发起 OAuth 2.0 授权</span>
+                            </button>
+                          </div>
+
+                          <div className="pt-1 border-t border-black/6 dark:border-white/8">
+                            <button
+                              type="button"
+                              onClick={() => setShowFallbackAppPwd((v) => !v)}
+                              className="text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                            >
+                              {showFallbackAppPwd
+                                ? '收起应用专用密码输入'
+                                : '改用 Google 16 位应用专用密码（免 OAuth Client ID）'}
+                            </button>
+                            {showFallbackAppPwd && (
+                              <div className="mt-2 space-y-1.5">
+                                <div className="relative">
+                                  <input
+                                    type={showPassword ? 'text' : 'password'}
+                                    autoComplete="new-password"
+                                    value={passwordInput}
+                                    onChange={(e) => setPasswordInput(e.target.value)}
+                                    placeholder="输入 16 位应用专用密码，保存后将切换为应用密码模式"
+                                    className="w-full h-9 pl-3 pr-9 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowPassword((v) => !v)}
+                                    aria-label={showPassword ? '隐藏授权码' : '显示授权码'}
+                                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 cursor-pointer"
+                                  >
+                                    {showPassword ? (
+                                      <EyeOff className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <Eye className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <label className="text-zinc-500">
+                              {providerInput === 'gmail'
+                                ? 'Google 16 位应用专用密码（留空保持不变）'
+                                : '客户端授权码 / 应用专用密码（留空保持不变）'}
+                            </label>
+                            {providerInput === 'gmail' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void openExternalUrl('https://myaccount.google.com/apppasswords')
+                                }
+                                className="inline-flex items-center gap-1 text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>前往 Google 生成应用专用密码</span>
+                              </button>
+                            )}
+                          </div>
+                          <div className="relative">
+                            <input
+                              type={showPassword ? 'text' : 'password'}
+                              autoComplete="new-password"
+                              value={passwordInput}
+                              onChange={(e) => setPasswordInput(e.target.value)}
+                              placeholder="已加密存入钥匙串，留空保持不变，输入新授权码可更新"
+                              className="w-full h-9 pl-3 pr-9 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowPassword((v) => !v)}
+                              aria-label={showPassword ? '隐藏授权码' : '显示授权码'}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                            >
+                              {showPassword ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* IMAP / SMTP server & port */}
+                      <div className="grid grid-cols-4 gap-2">
+                        <div className="col-span-3">
+                          <label className="block text-zinc-500 mb-1">IMAP 服务器</label>
+                          <input
+                            type="text"
+                            value={imapHostInput}
+                            onChange={(e) => setImapHostInput(e.target.value)}
+                            className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-zinc-500 mb-1">IMAP 端口</label>
+                          <input
+                            type="number"
+                            value={imapPortInput}
+                            onChange={(e) => setImapPortInput(Number(e.target.value))}
+                            className="w-full h-9 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-2">
+                        <div className="col-span-3">
+                          <label className="block text-zinc-500 mb-1">SMTP 服务器</label>
+                          <input
+                            type="text"
+                            value={smtpHostInput}
+                            onChange={(e) => setSmtpHostInput(e.target.value)}
+                            className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-zinc-500 mb-1">SMTP 端口</label>
+                          <input
+                            type="number"
+                            value={smtpPortInput}
+                            onChange={(e) => setSmtpPortInput(Number(e.target.value))}
+                            className="w-full h-9 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Proxy & Color */}
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <label className="flex items-center gap-1 text-zinc-500">
+                              <Globe className="w-3.5 h-3.5" />
+                              <span>独立代理</span>
+                            </label>
+                            {proxyInput && (
+                              <button
+                                type="button"
+                                onClick={() => setProxyInput('')}
+                                className="text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                              >
+                                清空直连
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            type="text"
+                            value={proxyInput}
+                            onChange={(e) => setProxyInput(e.target.value)}
+                            placeholder="留空直连；如 socks5://127.0.0.1:7890"
+                            className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-zinc-500 mb-1">账号标识色</label>
+                          <div className="flex items-center gap-2 h-9">
+                            {COLORS.map((c) => (
+                              <button
+                                key={c}
+                                type="button"
+                                onClick={() => setColorHexInput(c)}
+                                style={{ backgroundColor: c }}
+                                className={`w-5 h-5 rounded-full cursor-pointer transition ${
+                                  colorHexInput === c
+                                    ? 'ring-2 ring-offset-2 ring-[#007aff]'
+                                    : 'opacity-70'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                        </div>
                       </div>
 
                       <div>
                         <label className="block text-zinc-500 mb-1">默认发信签名档</label>
                         <textarea
-                          rows={3}
+                          rows={2}
                           value={signatureInput}
                           onChange={(e) => setSignatureInput(e.target.value)}
                           className="w-full p-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
                         />
                       </div>
 
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoAppendSentInput}
+                          onChange={(e) => setAutoAppendSentInput(e.target.checked)}
+                        />
+                        <span>发信后校验并自动补写已发送文件夹（163 / QQ 推荐开启）</span>
+                      </label>
+
+                      {accountErrorMsg && (
+                        <div className="p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/25 text-rose-600 dark:text-rose-300">
+                          {accountErrorMsg}
+                        </div>
+                      )}
+
                       <div className="flex items-center justify-between pt-1">
                         <button
                           type="button"
-                          disabled={testing}
+                          disabled={testing || savingAccount}
                           onClick={() => void handleTestAccount()}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/8 disabled:opacity-50 cursor-pointer"
                         >
                           <Activity className="w-3.5 h-3.5 text-[#007aff]" />
-                          <span>{testing ? '正在检测 IMAP/SMTP...' : '一键连通性体检'}</span>
+                          <span>
+                            {testing
+                              ? '正在检测 IMAP/SMTP...'
+                              : isFormDirty
+                                ? '保存并体检连通性'
+                                : '一键连通性体检'}
+                          </span>
                         </button>
 
                         <button
                           type="button"
+                          disabled={savingAccount || testing}
                           onClick={() => void handleSaveAccountConfig()}
-                          className="px-3.5 py-1.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] cursor-pointer"
+                          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] disabled:opacity-50 cursor-pointer"
                         >
-                          保存账号配置
+                          {savingAccount && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          <span>保存并重连</span>
                         </button>
                       </div>
 
@@ -335,7 +938,7 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
                             </div>
                           )}
                           {healthReport.errorMessage && (
-                            <div className="mt-1">{healthReport.errorMessage}</div>
+                            <div className="mt-1 leading-relaxed">{healthReport.errorMessage}</div>
                           )}
                         </div>
                       )}
@@ -348,8 +951,20 @@ export function SettingsModal({ open, initialAccount, onClose }: SettingsModalPr
 
           {tab === 'oauth' && (
             <div className="space-y-3">
-              <div className="p-3 rounded-xl bg-sky-500/8 border border-sky-500/20 text-sky-900 dark:text-sky-200 leading-relaxed">
-                为保证代码库不包含硬编码密钥，Google Desktop OAuth 2.0 凭据支持从构建环境变量（`OPENMAIL_GMAIL_CLIENT_ID`）读取，也可在此手动配置并加密存入本地 Keyring。
+              <div className="p-3 rounded-xl bg-sky-500/8 border border-sky-500/20 text-sky-900 dark:text-sky-200 leading-relaxed space-y-2">
+                <p>
+                  为保证代码库不包含硬编码密钥，Google Desktop OAuth 2.0 凭据支持从构建环境变量（`OPENMAIL_GMAIL_CLIENT_ID`）或本地 `.env.local` 读取，也可在此手动配置并加密存入本地 Keyring。
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUrl('https://console.cloud.google.com/apis/credentials')
+                  }
+                  className="inline-flex items-center gap-1 text-[#007aff] hover:underline font-medium cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>打开 Google Cloud Console 创建桌面端 OAuth 凭据</span>
+                </button>
               </div>
 
               <div className="text-zinc-500">

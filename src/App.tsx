@@ -29,6 +29,13 @@ export default function App() {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTargetAcc, setSettingsTargetAcc] = useState<AccountSummary | null>(null);
+  const [settingsAutoTest, setSettingsAutoTest] = useState(false);
+
+  const openAccountSettings = (acc: AccountSummary, opts?: { autoRunTest?: boolean }) => {
+    setSettingsTargetAcc(acc);
+    setSettingsAutoTest(Boolean(opts?.autoRunTest));
+    setSettingsOpen(true);
+  };
 
   const draggingRef = useRef<{
     type: 'sidebar' | 'list';
@@ -147,32 +154,32 @@ export default function App() {
       <AccountSidebar
         width={effectiveSidebarWidth}
         onOpenAddAccount={() => setWizardOpen(true)}
-        onSelectAccountSettings={(acc) => {
-          setSettingsTargetAcc(acc);
-          setSettingsOpen(true);
-        }}
+        onSelectAccountSettings={openAccountSettings}
       />
 
-      {/* Splitter 1 */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="调整侧边栏宽度"
-        onPointerDown={(e) => {
-          draggingRef.current = {
-            type: 'sidebar',
-            startX: e.clientX,
-            startWidth: effectiveSidebarWidth,
-          };
-        }}
-        className="w-1 shrink-0 cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors z-10 bg-transparent"
-      />
+      {/* Splitter 1 (zero-width layout footprint to prevent transparent background bleed in dark mode) */}
+      <div className="relative w-0 shrink-0 z-20">
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整侧边栏宽度"
+          onPointerDown={(e) => {
+            draggingRef.current = {
+              type: 'sidebar',
+              startX: e.clientX,
+              startWidth: effectiveSidebarWidth,
+            };
+          }}
+          className="absolute inset-y-0 -left-[3px] w-[6px] cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors bg-transparent"
+        />
+      </div>
 
       {/* Right Workspace (Toolbar + Content) */}
       <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white dark:bg-zinc-950">
         <TitleBar
           onOpenSettings={() => {
             setSettingsTargetAcc(null);
+            setSettingsAutoTest(false);
             setSettingsOpen(true);
           }}
           onOpenAddAccount={() => setWizardOpen(true)}
@@ -185,22 +192,27 @@ export default function App() {
           />
         ) : (
           <div className="flex-1 min-h-0 flex overflow-hidden">
-            <MessageListPane width={effectiveListWidth} />
-
-            {/* Splitter 2 */}
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="调整邮件列表宽度"
-              onPointerDown={(e) => {
-                draggingRef.current = {
-                  type: 'list',
-                  startX: e.clientX,
-                  startWidth: effectiveListWidth,
-                };
-              }}
-              className="w-1 shrink-0 cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors z-10 bg-transparent"
+            <MessageListPane
+              width={effectiveListWidth}
+              onOpenAccountSettings={openAccountSettings}
             />
+
+            {/* Splitter 2 (zero-width layout footprint) */}
+            <div className="relative w-0 shrink-0 z-20">
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="调整邮件列表宽度"
+                onPointerDown={(e) => {
+                  draggingRef.current = {
+                    type: 'list',
+                    startX: e.clientX,
+                    startWidth: effectiveListWidth,
+                  };
+                }}
+                className="absolute inset-y-0 -left-[3px] w-[6px] cursor-col-resize hover:bg-[#007aff]/60 active:bg-[#007aff] transition-colors bg-transparent"
+              />
+            </div>
 
             <MessageReaderPane
               onOpenAddAccount={() => setWizardOpen(true)}
@@ -220,7 +232,11 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         initialAccount={settingsTargetAcc}
-        onClose={() => setSettingsOpen(false)}
+        autoRunTest={settingsAutoTest}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsAutoTest(false);
+        }}
       />
     </div>
   );

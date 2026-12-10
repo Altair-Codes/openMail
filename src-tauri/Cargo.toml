@@ -1,6 +1,6 @@
 [package]
 name = "openmail"
-version = "0.1.1"
+version = "0.1.2"
 description = "openMail - Cross-platform multi-account email client with Win11 Mica & macOS Sequoia Mail aesthetics"
 authors = ["OpenMail"]
 edition = "2021"
@@ -15,6 +15,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-opener = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 window-vibrancy = "0.8"
 
 serde = { version = "1", features = ["derive"] }

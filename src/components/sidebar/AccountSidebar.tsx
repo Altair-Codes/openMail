@@ -1,27 +1,37 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   Archive,
   ChevronDown,
   ChevronRight,
+  Copy,
   FileEdit,
   Flag,
   GripVertical,
   Inbox,
-  MailCheck,
+  Pencil,
   Plus,
+  RefreshCw,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import { usePointerReorder } from '../../hooks/usePointerReorder';
+import { mailApi } from '../../services/mailApi';
 import { useMailStore } from '../../stores/useMailStore';
 import type { AccountSummary, FolderRole } from '../../types/mail';
+import { parseAccountDiagnosis } from '../../utils/accountDiagnostics';
 import { isWindowsRuntime } from '../../utils/sanitizeMailHtml';
 
 interface AccountSidebarProps {
   width: number;
   onOpenAddAccount: () => void;
-  onSelectAccountSettings: (account: AccountSummary) => void;
+  onSelectAccountSettings: (
+    account: AccountSummary,
+    opts?: { autoRunTest?: boolean },
+  ) => void;
 }
 
 const ROLE_ICON: Record<FolderRole, typeof Inbox> = {
@@ -143,9 +153,18 @@ export function AccountSidebar({
     flaggedOnly,
     selectScope,
     reorderAccounts,
+    syncNow,
+    refreshData,
+    showToast,
   } = useMailStore();
 
   const [expandedAccounts, setExpandedAccounts] = useState<Record<string, boolean>>({});
+  const [contextMenu, setContextMenu] = useState<{
+    accountId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const accountIds = useMemo(() => accounts.map((a) => a.id), [accounts]);
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
@@ -162,6 +181,25 @@ export function AccountSidebar({
     onCommit: (nextIds) => void reorderAccounts(nextIds),
   });
 
+  useEffect(() => {
+    if (!contextMenu) return;
+    const closeMenu = () => {
+      setContextMenu(null);
+      setConfirmDeleteId(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeMenu();
+    };
+    window.addEventListener('pointerdown', closeMenu);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', closeMenu, true);
+    return () => {
+      window.removeEventListener('pointerdown', closeMenu);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', closeMenu, true);
+    };
+  }, [contextMenu]);
+
   const totalUnread = accounts.reduce((sum, acc) => sum + acc.unreadCount, 0);
   const showWinBrand = isWindowsRuntime() || settings.previewWin11Controls;
 
@@ -175,6 +213,33 @@ export function AccountSidebar({
         ? 'bg-[#007aff] text-white font-medium shadow-xs'
         : 'text-zinc-700 dark:text-zinc-200 hover:bg-black/6 dark:hover:bg-white/8'
     }`;
+
+  const contextAccount = contextMenu ? accountMap.get(contextMenu.accountId) ?? null : null;
+
+  const handleCopyEmail = async (email: string) => {
+    try {
+      await navigator.clipboard?.writeText(email);
+      showToast(`已复制邮箱地址：${email}`);
+    } catch {
+      showToast(email);
+    }
+  };
+
+  const handleDeleteFromMenu = async (acc: AccountSummary) => {
+    if (confirmDeleteId !== acc.id) {
+      setConfirmDeleteId(acc.id);
+      return;
+    }
+    try {
+      await mailApi.accountDelete(acc.id, settings.demoMode);
+      setContextMenu(null);
+      setConfirmDeleteId(null);
+      await refreshData();
+      showToast(`已移除账号 ${acc.email}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   return (
     <aside
@@ -288,7 +353,7 @@ export function AccountSidebar({
           </div>
         </section>
 
-        {/* Accounts Section (Supports vertical pointer drag-and-drop reordering) */}
+        {/* Accounts Section (Supports vertical pointer drag-and-drop reordering & right-click menu) */}
         <section>
           <div className="px-2.5 pb-1.5 flex items-center justify-between">
             <span className="text-[11px] font-semibold tracking-wider uppercase text-zinc-500 dark:text-zinc-400">
@@ -320,6 +385,9 @@ export function AccountSidebar({
                   selectedFolderRole === 'inbox' &&
                   !flaggedOnly;
                 const accountFolders = folders.filter((f) => f.accountId === acc.id);
+                const hasProblem =
+                  acc.syncStatus === 'offline' || acc.syncStatus === 'auth_error';
+                const diagnosis = hasProblem ? parseAccountDiagnosis(acc) : null;
 
                 return (
                   <div
@@ -331,13 +399,25 @@ export function AccountSidebar({
                     }`}
                   >
                     <div
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+                        const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+                        setConfirmDeleteId(null);
+                        setContextMenu({
+                          accountId: acc.id,
+                          x: Math.min(e.clientX, Math.max(12, vw - 216)),
+                          y: Math.min(e.clientY, Math.max(12, vh - 230)),
+                        });
+                      }}
                       onPointerDown={(e) => {
                         if ((e.target as HTMLElement).closest('button[data-no-drag="true"]')) {
                           return;
                         }
                         handlePointerDown(acc.id, e);
                       }}
-                      className={`group flex items-center gap-1 px-1.5 py-1.5 rounded-lg transition touch-none ${
+                      className={`group rounded-lg transition touch-none ${
                         isDragging
                           ? 'bg-white dark:bg-zinc-800 shadow-lg ring-2 ring-[#007aff]/60'
                           : isInboxSelected
@@ -345,74 +425,100 @@ export function AccountSidebar({
                             : 'hover:bg-black/6 dark:hover:bg-white/8 text-zinc-700 dark:text-zinc-200'
                       }`}
                     >
-                      <span
-                        title="上下拖拽调整账号与 Alt+1~9 快捷键顺序"
-                        className="w-0 overflow-hidden group-hover:w-3.5 opacity-0 group-hover:opacity-80 transition-all cursor-grab active:cursor-grabbing text-zinc-400 shrink-0"
-                      >
-                        <GripVertical className="w-3 h-3" />
-                      </span>
+                      <div className="flex items-center gap-1 px-1.5 py-1.5">
+                        <span
+                          title="上下拖拽调整账号与 Alt+1~9 快捷键顺序"
+                          className="w-0 overflow-hidden group-hover:w-3.5 opacity-0 group-hover:opacity-80 transition-all cursor-grab active:cursor-grabbing text-zinc-400 shrink-0"
+                        >
+                          <GripVertical className="w-3 h-3" />
+                        </span>
 
-                      <button
-                        type="button"
-                        data-no-drag="true"
-                        onClick={() => toggleExpand(acc.id)}
-                        className="p-0.5 rounded hover:bg-black/8 dark:hover:bg-white/10 text-zinc-400 cursor-pointer shrink-0"
-                        aria-label="展开文件夹"
-                      >
-                        {isExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        )}
-                      </button>
+                        <button
+                          type="button"
+                          data-no-drag="true"
+                          onClick={() => toggleExpand(acc.id)}
+                          className="p-0.5 rounded hover:bg-black/8 dark:hover:bg-white/10 text-zinc-400 cursor-pointer shrink-0"
+                          aria-label="展开文件夹"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          )}
+                        </button>
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (shouldSuppressClick()) return;
-                          void selectScope(acc.id, 'inbox');
-                        }}
-                        className="flex-1 min-w-0 flex items-center justify-between text-left cursor-pointer"
-                      >
-                        <div className="min-w-0 flex items-center gap-2">
-                          <span
-                            className="w-2.5 h-2.5 rounded-full shrink-0"
-                            style={{ backgroundColor: acc.colorHex }}
-                          />
-                          <div className="min-w-0">
-                            <div className="text-[13px] font-medium truncate leading-tight flex items-center gap-1">
-                              <span className="truncate">{acc.displayName}</span>
-                              {idx < 9 && (
-                                <span className="hidden group-hover:inline text-[9px] font-mono opacity-55">
-                                  Alt+{idx + 1}
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                              {acc.email}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (shouldSuppressClick()) return;
+                            void selectScope(acc.id, 'inbox');
+                          }}
+                          className="flex-1 min-w-0 flex items-center justify-between text-left cursor-pointer"
+                        >
+                          <div className="min-w-0 flex items-center gap-2">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: acc.colorHex }}
+                            />
+                            <div className="min-w-0">
+                              <div className="text-[13px] font-medium truncate leading-tight flex items-center gap-1">
+                                <span className="truncate">{acc.displayName}</span>
+                                {idx < 9 && (
+                                  <span className="hidden group-hover:inline text-[9px] font-mono opacity-55">
+                                    Alt+{idx + 1}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                                {acc.email}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0 ml-1">
-                          <StatusTag status={acc.syncStatus} detail={acc.statusDetail} />
-                          <SyncDot status={acc.syncStatus} detail={acc.statusDetail} />
-                          {acc.unreadCount > 0 && (
-                            <span className="px-1.5 py-0.2 rounded-full text-[11px] font-medium bg-black/8 dark:bg-white/12 text-zinc-700 dark:text-zinc-200">
-                              {acc.unreadCount}
-                            </span>
-                          )}
-                        </div>
-                      </button>
+                          <div className="flex items-center gap-1.5 shrink-0 ml-1">
+                            <StatusTag status={acc.syncStatus} detail={acc.statusDetail} />
+                            <SyncDot status={acc.syncStatus} detail={acc.statusDetail} />
+                            {acc.unreadCount > 0 && (
+                              <span className="px-1.5 py-0.2 rounded-full text-[11px] font-medium bg-black/8 dark:bg-white/12 text-zinc-700 dark:text-zinc-200">
+                                {acc.unreadCount}
+                              </span>
+                            )}
+                          </div>
+                        </button>
 
-                      <button
-                        type="button"
-                        data-no-drag="true"
-                        onClick={() => onSelectAccountSettings(acc)}
-                        title={acc.statusDetail ?? '账号配置与代理'}
-                        className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-black/8 dark:hover:bg-white/10 text-zinc-400 transition cursor-pointer shrink-0"
-                      >
-                        <MailCheck className="w-3.5 h-3.5" />
-                      </button>
+                        <button
+                          type="button"
+                          data-no-drag="true"
+                          onClick={() => onSelectAccountSettings(acc)}
+                          title={acc.statusDetail ?? '编辑与核对账号配置'}
+                          aria-label={`编辑 ${acc.email} 配置`}
+                          className={`p-1 rounded hover:bg-black/8 dark:hover:bg-white/10 transition cursor-pointer shrink-0 ${
+                            hasProblem
+                              ? 'opacity-100 text-amber-500 dark:text-amber-300'
+                              : 'opacity-0 group-hover:opacity-100 text-zinc-400'
+                          }`}
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {hasProblem && diagnosis && (
+                        <button
+                          type="button"
+                          data-no-drag="true"
+                          onClick={() => onSelectAccountSettings(acc)}
+                          title={`${diagnosis.summary}（点击打开核对与编辑）`}
+                          className={`w-[calc(100%-12px)] mx-1.5 mb-1.5 px-2 py-1 rounded-md text-left text-[10.5px] flex items-center gap-1.5 transition cursor-pointer ${
+                            acc.syncStatus === 'auth_error'
+                              ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20'
+                              : 'bg-amber-500/12 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                          }`}
+                        >
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                          <span className="truncate flex-1">
+                            {diagnosis.category} · 点击核对
+                          </span>
+                        </button>
+                      )}
                     </div>
 
                     {isExpanded && (
@@ -456,16 +562,101 @@ export function AccountSidebar({
           (a) => a.syncStatus === 'online' || a.syncStatus === 'syncing',
         ).length;
         const offlineCount = accounts.filter((a) => a.syncStatus === 'offline').length;
+        const authErrorCount = accounts.filter((a) => a.syncStatus === 'auth_error').length;
         return (
           <div className="px-3 py-2 border-t border-black/6 dark:border-white/8 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-between gap-2">
             <span className="truncate">
               在线 {onlineCount}/{accounts.length}
               {offlineCount > 0 ? ` · ${offlineCount} 离线(心跳)` : ''}
+              {authErrorCount > 0 ? ` · ${authErrorCount} 需核对` : ''}
             </span>
             <span className="truncate max-w-[110px]">本地密钥库已加密</span>
           </div>
         );
       })()}
+
+      {/* Account right-click context menu */}
+      {contextMenu && contextAccount && (
+        <div
+          role="menu"
+          onPointerDown={(e) => e.stopPropagation()}
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          className="fixed z-50 w-52 py-1.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-black/10 dark:border-white/12 shadow-2xl text-xs text-zinc-800 dark:text-zinc-100"
+        >
+          <div className="px-3 py-1 border-b border-black/6 dark:border-white/8 mb-1">
+            <div className="font-medium truncate">{contextAccount.displayName}</div>
+            <div className="text-[10.5px] text-zinc-500 dark:text-zinc-400 truncate">
+              {contextAccount.email}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onSelectAccountSettings(contextAccount);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[#007aff] hover:text-white transition text-left cursor-pointer"
+          >
+            <Pencil className="w-3.5 h-3.5" />
+            <span>编辑与核对账号配置</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onSelectAccountSettings(contextAccount, { autoRunTest: true });
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[#007aff] hover:text-white transition text-left cursor-pointer"
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>一键连通性体检</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              void syncNow(contextAccount.id);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[#007aff] hover:text-white transition text-left cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>立即重连并同步</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              void handleCopyEmail(contextAccount.email);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[#007aff] hover:text-white transition text-left cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            <span>复制邮箱地址</span>
+          </button>
+
+          <div className="my-1 border-t border-black/6 dark:border-white/8" />
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => void handleDeleteFromMenu(contextAccount)}
+            className="w-full px-3 py-1.5 flex items-center gap-2 text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 transition text-left cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>
+              {confirmDeleteId === contextAccount.id ? '再次点击确认移除' : '移除账号'}
+            </span>
+          </button>
+        </div>
+      )}
     </aside>
   );
 }

@@ -48,6 +48,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("mail-img", |ctx, request, responder| {
             let app_handle = ctx.app_handle();
             if let Some(proxy_svc) = app_handle.try_state::<ImageProxyService>() {
@@ -111,6 +113,14 @@ pub fn run() {
             });
 
             if let Some(main_win) = app.get_webview_window("main") {
+                if let Ok(settings) = db_for_win.load_app_settings() {
+                    let tauri_theme = match settings.theme.as_str() {
+                        "dark" => Some(tauri::Theme::Dark),
+                        "light" => Some(tauri::Theme::Light),
+                        _ => None,
+                    };
+                    let _ = main_win.set_theme(tauri_theme);
+                }
                 apply_platform_window_style(&main_win);
                 restore_and_show_main_window(&main_win, &db_for_win);
                 attach_main_window_lifecycle(&main_win, db_for_win.clone());
@@ -132,6 +142,7 @@ pub fn run() {
             commands::folders_list,
             commands::account_add_app_password,
             commands::account_start_gmail_oauth,
+            commands::account_update,
             commands::account_update_proxy,
             commands::account_update_signature,
             commands::account_delete,
@@ -148,6 +159,7 @@ pub fn run() {
             commands::outbox_list,
             commands::window_open_compose,
             commands::window_set_theme,
+            commands::app_prepare_relaunch,
         ])
         .run(tauri::generate_context!())
         .expect("error while running openMail application");

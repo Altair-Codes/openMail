@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Archive,
+  ArrowDownToLine,
   Flag,
   Forward,
   Minus,
@@ -36,6 +37,9 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount }: TitleBarProps) {
     searchKeyword,
     searchLatencyMs,
     syncing,
+    updateStatus,
+    availableUpdate,
+    updateProgress,
     runSearch,
     clearSearch,
     syncNow,
@@ -236,6 +240,27 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount }: TitleBarProps) {
 
       {/* Right: Theme / Settings / Windows 11 Native Window Controls */}
       <div className="flex items-center gap-1">
+        {availableUpdate &&
+          (updateStatus === 'available' ||
+            updateStatus === 'downloading' ||
+            updateStatus === 'installing') && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              title={`发现新版本 v${availableUpdate.version}，点击打开设置下载并重启更新`}
+              className="mr-1 flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 transition cursor-pointer"
+            >
+              <ArrowDownToLine className="w-3 h-3" />
+              <span>
+                {updateStatus === 'downloading'
+                  ? `更新中 ${updateProgress.percent ?? 0}%`
+                  : updateStatus === 'installing'
+                    ? '正在安装…'
+                    : `新版本 v${availableUpdate.version}`}
+              </span>
+            </button>
+          )}
+
         <button
           type="button"
           onClick={toggleTheme}

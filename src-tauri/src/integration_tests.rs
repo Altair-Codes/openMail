@@ -1188,3 +1188,213 @@ async fn auxiliary_folder_error_does_not_fail_inbox_sync_and_auth_rejection_mark
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn imap_without_idle_support_falls_back_to_noop_polling_and_stays_online() {
+    let dir = temp_test_dir("no-idle-fallback");
+    let db_path = dir.join("mail.db");
+    let bodies_dir = dir.join("bodies");
+    let attachments_dir = dir.join("attachments");
+    std::fs::create_dir_all(&bodies_dir).unwrap();
+    std::fs::create_dir_all(&attachments_dir).unwrap();
+
+    let vault = Arc::new(MemoryVault::new());
+    let master = vault.get_or_create_master_key().unwrap();
+    let crypto = FileCrypto::derive_from_master(&master).unwrap();
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+
+    // Server 1: CAPABILITY explicitly omits IDLE (like 126/163 IMAP) -> must never send IDLE
+    let s1_idle_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s1_idle_flag = s1_idle_called.clone();
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port1 = listener1.local_addr().unwrap().port();
+    let srv1 = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener1.accept().await else { break };
+            let flag = s1_idle_flag.clone();
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.into_split();
+                let mut reader = BufReader::new(rh);
+                let _ = wh.write_all(b"* OK Mock 126 Ready\r\n").await;
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim().to_string();
+                    line.clear();
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("*");
+                    let cmd = parts.next().unwrap_or("");
+                    let up = cmd.to_ascii_uppercase();
+                    if up.starts_with("CAPABILITY") {
+                        let _ = wh
+                            .write_all(
+                                format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN ID\r\n{tag} OK CAPABILITY completed\r\n")
+                                    .as_bytes(),
+                            )
+                            .await;
+                    } else if up.starts_with("LIST ") {
+                        let _ = wh
+                            .write_all(b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n")
+                            .await;
+                        let _ = wh.write_all(format!("{tag} OK LIST\r\n").as_bytes()).await;
+                    } else if up.starts_with("SELECT ") {
+                        let _ = wh
+                            .write_all(
+                                format!("* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK SELECT\r\n")
+                                    .as_bytes(),
+                            )
+                            .await;
+                    } else if up.starts_with("UID SEARCH") {
+                        let _ = wh
+                            .write_all(format!("* SEARCH\r\n{tag} OK SEARCH\r\n").as_bytes())
+                            .await;
+                    } else if up.starts_with("IDLE") {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = wh
+                            .write_all(format!("{tag} BAD command not support\r\n").as_bytes())
+                            .await;
+                    } else {
+                        let _ = wh.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            });
+        }
+    });
+
+    // Server 2: CAPABILITY empty, rejects IDLE with `BAD command not support` -> runtime downgrade
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let srv2 = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener2.accept().await else { break };
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.into_split();
+                let mut reader = BufReader::new(rh);
+                let _ = wh.write_all(b"* OK Mock No-Idle Ready\r\n").await;
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim().to_string();
+                    line.clear();
+                    let mut parts = trimmed.splitn(2, ' ');
+                    let tag = parts.next().unwrap_or("*");
+                    let cmd = parts.next().unwrap_or("");
+                    let up = cmd.to_ascii_uppercase();
+                    if up.starts_with("LIST ") {
+                        let _ = wh
+                            .write_all(b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n")
+                            .await;
+                        let _ = wh.write_all(format!("{tag} OK LIST\r\n").as_bytes()).await;
+                    } else if up.starts_with("SELECT ") {
+                        let _ = wh
+                            .write_all(
+                                format!("* 0 EXISTS\r\n* OK [UIDVALIDITY 2] ok\r\n{tag} OK SELECT\r\n")
+                                    .as_bytes(),
+                            )
+                            .await;
+                    } else if up.starts_with("UID SEARCH") {
+                        let _ = wh
+                            .write_all(format!("* SEARCH\r\n{tag} OK SEARCH\r\n").as_bytes())
+                            .await;
+                    } else if up.starts_with("IDLE") {
+                        let _ = wh
+                            .write_all(format!("{tag} BAD command not support\r\n").as_bytes())
+                            .await;
+                    } else {
+                        let _ = wh.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            });
+        }
+    });
+
+    for (id, port) in [("acc-cap-noidle", port1), ("acc-bad-idle", port2)] {
+        let cred = vault
+            .save_account_secret(
+                id,
+                &AccountSecret {
+                    password: Some("pass".to_string()),
+                    access_token: None,
+                    refresh_token: None,
+                    expires_at: None,
+                },
+            )
+            .unwrap();
+        db.insert_or_update_account(&NewAccountRecord {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            email: format!("{id}@126.com"),
+            provider: "netease163".to_string(),
+            auth_type: "app_password".to_string(),
+            credential_key: cred,
+            imap_host: "127.0.0.1".to_string(),
+            imap_port: port,
+            smtp_host: "127.0.0.1".to_string(),
+            smtp_port: 1025,
+            proxy_url: None,
+            auto_append_sent: true,
+            signature: String::new(),
+            color_hex: "#6366f1".to_string(),
+        })
+        .unwrap();
+    }
+
+    let sync_mgr = SyncManager::new(
+        db.clone(),
+        vault.clone(),
+        crypto,
+        bodies_dir,
+        attachments_dir,
+        None,
+    )
+    .with_heartbeat_timings(Duration::from_millis(80), Duration::from_millis(200));
+
+    sync_mgr.start_or_restart_worker(db.get_account("acc-cap-noidle").unwrap());
+    sync_mgr.start_or_restart_worker(db.get_account("acc-bad-idle").unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut cap_polling_online = false;
+    let mut bad_polling_online = false;
+    while Instant::now() < deadline {
+        let a1 = db.get_account("acc-cap-noidle").unwrap();
+        if a1.sync_status == "online"
+            && a1.status_detail.as_deref().unwrap_or("").contains("轮询")
+        {
+            cap_polling_online = true;
+        }
+        let a2 = db.get_account("acc-bad-idle").unwrap();
+        if a2.sync_status == "online"
+            && a2.status_detail.as_deref().unwrap_or("").contains("轮询")
+        {
+            bad_polling_online = true;
+        }
+        if cap_polling_online && bad_polling_online {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert!(
+        cap_polling_online,
+        "CAPABILITY without IDLE must switch directly to NOOP polling and stay online"
+    );
+    assert!(
+        !s1_idle_called.load(std::sync::atomic::Ordering::SeqCst),
+        "IDLE must not be sent when CAPABILITY explicitly omits IDLE"
+    );
+    assert!(
+        bad_polling_online,
+        "BAD command not support on IDLE must downgrade cleanly to NOOP polling and stay online"
+    );
+
+    sync_mgr.stop_worker("acc-cap-noidle");
+    sync_mgr.stop_worker("acc-bad-idle");
+    srv1.abort();
+    srv2.abort();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

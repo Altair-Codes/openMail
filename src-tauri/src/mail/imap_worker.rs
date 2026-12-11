@@ -24,6 +24,7 @@ use crate::security::vault::VaultStore;
 const INITIAL_SYNC_WINDOW: usize = 500;
 const IDLE_HEARTBEAT_SECS: u64 = 60;
 const IDLE_IO_TIMEOUT_SECS: u64 = 12;
+const POLL_INTERVAL_SECS: u64 = 30;
 const OFFLINE_HEARTBEAT_SECS: u64 = 15;
 const HEARTBEAT_PROBE_TIMEOUT_SECS: u64 = 5;
 
@@ -201,6 +202,7 @@ impl SyncManager {
         mut sync_now_rx: watch::Receiver<u64>,
     ) {
         let mut consecutive_failures: u32 = 0;
+        let mut idle_supported = true;
 
         loop {
             if *cancel_rx.borrow() {
@@ -214,7 +216,15 @@ impl SyncManager {
 
             self.emit_status(&account_id, "syncing", Some("正在连接并增量同步..."), None);
 
-            match self.sync_and_idle_cycle(&account, &mut cancel_rx, &mut sync_now_rx).await {
+            match self
+                .sync_and_idle_cycle(
+                    &account,
+                    &mut idle_supported,
+                    &mut cancel_rx,
+                    &mut sync_now_rx,
+                )
+                .await
+            {
                 Ok(()) => {
                     consecutive_failures = 0;
                 }
@@ -317,22 +327,16 @@ impl SyncManager {
         }
     }
 
-    async fn sync_and_idle_cycle(
+    async fn sync_folders_pass(
         &self,
+        session: &mut ImapSession,
         account: &AccountSummary,
-        cancel_rx: &mut watch::Receiver<bool>,
-        sync_now_rx: &mut watch::Receiver<u64>,
+        folders: &[(String, String)],
+        phase_label: &str,
     ) -> AppResult<()> {
-        let (mut session, _) = open_imap_session(account, &self.vault).await?;
-        let folders = discover_and_store_folders(&mut session, &self.db, &account.id).await?;
-
-        let mut inbox_remote = "INBOX".to_string();
-        for (remote, role) in &folders {
-            if role == "inbox" {
-                inbox_remote = remote.clone();
-            }
+        for (remote, role) in folders {
             match sync_single_folder(
-                &mut session,
+                session,
                 &self.db,
                 account,
                 remote,
@@ -345,31 +349,133 @@ impl SyncManager {
                 Ok(added) => self.emit_new_messages(&account.id, role, added),
                 Err(err) if role != "inbox" && is_non_fatal_aux_folder_error(&err) => {
                     warn!(
-                        "Skipping auxiliary folder {}:{} on {}: {}",
-                        role, remote, account.email, err
+                        "Skipping auxiliary folder {}:{} on {} during {}: {}",
+                        role, remote, account.email, phase_label, err
                     );
                 }
                 Err(err) => return Err(err),
             }
         }
+        Ok(())
+    }
+
+    async fn run_noop_polling_loop(
+        &self,
+        session: &mut ImapSession,
+        account: &AccountSummary,
+        folders: &[(String, String)],
+        inbox_remote: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+        sync_now_rx: &mut watch::Receiver<u64>,
+    ) -> AppResult<()> {
+        let online_detail = if account.proxy_url.is_some() {
+            "IMAP 定时轮询已保活 · 独立代理通道"
+        } else {
+            "IMAP 定时轮询已保活 · 直连"
+        };
+
+        loop {
+            if *cancel_rx.borrow() {
+                let _ = session.logout().await;
+                return Ok(());
+            }
+
+            let manual_sync = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)) => false,
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        let _ = session.logout().await;
+                        return Ok(());
+                    }
+                    false
+                }
+                _ = sync_now_rx.changed() => true,
+            };
+
+            tokio::time::timeout(Duration::from_secs(IDLE_IO_TIMEOUT_SECS), session.noop())
+                .await
+                .map_err(|_| AppError::Network("IMAP NOOP 保活超时，连接已断开".to_string()))?
+                .map_err(|e| AppError::Network(format!("IMAP NOOP 保活失败: {e}")))?;
+
+            if manual_sync {
+                self.emit_status(&account.id, "syncing", Some("正在拉取新邮件..."), None);
+            }
+            self.sync_folders_pass(session, account, folders, "polling sync")
+                .await?;
+
+            let ts = chrono::Utc::now().timestamp();
+            self.emit_status(&account.id, "online", Some(online_detail), Some(ts));
+
+            session
+                .select(inbox_remote)
+                .await
+                .map_err(|e| AppError::Network(format!("重新选择收件箱失败: {e}")))?;
+        }
+    }
+
+    async fn sync_and_idle_cycle(
+        &self,
+        account: &AccountSummary,
+        idle_supported: &mut bool,
+        cancel_rx: &mut watch::Receiver<bool>,
+        sync_now_rx: &mut watch::Receiver<u64>,
+    ) -> AppResult<()> {
+        let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        let folders = discover_and_store_folders(&mut session, &self.db, &account.id).await?;
+
+        let inbox_remote = folders
+            .iter()
+            .find(|(_, role)| role == "inbox")
+            .map(|(remote, _)| remote.clone())
+            .unwrap_or_else(|| "INBOX".to_string());
+
+        self.sync_folders_pass(&mut session, account, &folders, "initial sync")
+            .await?;
+
+        if *idle_supported {
+            if let Ok(Ok(caps)) = tokio::time::timeout(
+                Duration::from_secs(IDLE_IO_TIMEOUT_SECS),
+                session.capabilities(),
+            )
+            .await
+            {
+                if !caps.is_empty() && !(caps.has_str("IDLE") || caps.has_str("idle")) {
+                    info!(
+                        "Account {} server capabilities omit IDLE; using NOOP polling",
+                        account.email
+                    );
+                    *idle_supported = false;
+                }
+            }
+        }
 
         let now = chrono::Utc::now().timestamp();
-        self.emit_status(
-            &account.id,
-            "online",
-            Some(if account.proxy_url.is_some() {
-                "IMAP IDLE 已保活 · 独立代理通道"
-            } else {
-                "IMAP IDLE 已保活 · 直连"
-            }),
-            Some(now),
-        );
+        let online_detail = match (*idle_supported, account.proxy_url.is_some()) {
+            (true, true) => "IMAP IDLE 已保活 · 独立代理通道",
+            (true, false) => "IMAP IDLE 已保活 · 直连",
+            (false, true) => "IMAP 定时轮询已保活 · 独立代理通道",
+            (false, false) => "IMAP 定时轮询已保活 · 直连",
+        };
+        self.emit_status(&account.id, "online", Some(online_detail), Some(now));
 
-        // Enter IDLE loop on INBOX
+        // Enter IDLE or NOOP polling loop on INBOX
         session
             .select(&inbox_remote)
             .await
             .map_err(|e| AppError::MailProtocol(format!("选择收件箱失败: {e}")))?;
+
+        if !*idle_supported {
+            return self
+                .run_noop_polling_loop(
+                    &mut session,
+                    account,
+                    &folders,
+                    &inbox_remote,
+                    cancel_rx,
+                    sync_now_rx,
+                )
+                .await;
+        }
 
         loop {
             if *cancel_rx.borrow() {
@@ -378,10 +484,24 @@ impl SyncManager {
             }
 
             let mut idle = session.idle();
-            tokio::time::timeout(Duration::from_secs(IDLE_IO_TIMEOUT_SECS), idle.init())
-                .await
-                .map_err(|_| AppError::Network("IMAP IDLE 初始化超时，连接已断开".to_string()))?
-                .map_err(|e| AppError::Network(format!("IMAP IDLE 初始化失败: {e}")))?;
+            if let Err(err) = tokio::time::timeout(
+                Duration::from_secs(IDLE_IO_TIMEOUT_SECS),
+                idle.init(),
+            )
+            .await
+            .map_err(|_| AppError::Network("IMAP IDLE 初始化超时，连接已断开".to_string()))?
+            {
+                let err_str = err.to_string();
+                if is_idle_unsupported_error(&err_str) {
+                    info!(
+                        "Account {} rejected IDLE ({}); downgrading to NOOP polling",
+                        account.email, err_str
+                    );
+                    *idle_supported = false;
+                    return Ok(());
+                }
+                return Err(AppError::Network(format!("IMAP IDLE 初始化失败: {err_str}")));
+            }
 
             let (wait_fut, stop_src) =
                 idle.wait_with_timeout(Duration::from_secs(IDLE_HEARTBEAT_SECS));
@@ -413,28 +533,8 @@ impl SyncManager {
             match idle_outcome {
                 IdleResponse::NewData(_) | IdleResponse::ManualInterrupt => {
                     self.emit_status(&account.id, "syncing", Some("正在拉取新邮件..."), None);
-                    for (remote, role) in &folders {
-                        match sync_single_folder(
-                            &mut session,
-                            &self.db,
-                            account,
-                            remote,
-                            role,
-                            &self.bodies_dir,
-                            &self.file_crypto,
-                        )
-                        .await
-                        {
-                            Ok(added) => self.emit_new_messages(&account.id, role, added),
-                            Err(err) if role != "inbox" && is_non_fatal_aux_folder_error(&err) => {
-                                warn!(
-                                    "Skipping auxiliary folder {}:{} on {} during incremental sync: {}",
-                                    role, remote, account.email, err
-                                );
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
+                    self.sync_folders_pass(&mut session, account, &folders, "incremental sync")
+                        .await?;
                     let ts = chrono::Utc::now().timestamp();
                     self.emit_status(&account.id, "online", Some("IMAP IDLE 已保活"), Some(ts));
                     session
@@ -659,6 +759,25 @@ async fn probe_account_reachability(
     .await?;
     drop(stream);
     Ok(())
+}
+
+fn is_idle_unsupported_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("timed out")
+        || low.contains("超时")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
+        || low.contains("unexpected eof")
+    {
+        return false;
+    }
+    low.contains("command not support")
+        || low.contains("not supported")
+        || low.contains("unsupported")
+        || low.contains("unknown command")
+        || low.contains("unrecognized")
+        || low.contains("not implemented")
+        || low.contains("bad command")
 }
 
 fn is_non_fatal_aux_folder_error(err: &AppError) -> bool {

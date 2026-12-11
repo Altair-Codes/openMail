@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
   AlertTriangle,
   Bell,
   CheckCheck,
+  CheckSquare,
   ChevronDown,
   Filter,
   Paperclip,
@@ -12,9 +13,12 @@ import {
   ShoppingBag,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Star,
   Tag,
+  Trash2,
   UserCheck,
+  X,
 } from 'lucide-react';
 import { usePointerReorder } from '../../hooks/usePointerReorder';
 import { useMailStore } from '../../stores/useMailStore';
@@ -110,18 +114,37 @@ export function MessageListPane({
     selectedMessageId,
     loadingList,
     markingAllRead,
+    deletingMessages,
     hasMore,
     setCategory,
     setUnreadOnly,
     selectMessage,
     markAllRead,
+    bulkDeleteMessages,
     loadMoreMessages,
     reorderCategories,
     syncNow,
   } = useMailStore();
 
   const parentRef = useRef<HTMLDivElement>(null);
+  const lastClickedIdxRef = useRef<number | null>(null);
   const [showRawError, setShowRawError] = useState(false);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [confirmPermanent, setConfirmPermanent] = useState(false);
+
+  useEffect(() => {
+    setSelectedIds(new Set());
+    lastClickedIdxRef.current = null;
+    setConfirmPermanent(false);
+  }, [
+    selectedAccountId,
+    selectedFolderRole,
+    selectedCategory,
+    unreadOnly,
+    flaggedOnly,
+    searchKeyword,
+  ]);
 
   const categoryOrder = useMemo(
     () =>
@@ -172,6 +195,65 @@ export function MessageListPane({
   };
 
   const totalCountAllCategories = Object.values(categoryCounts).reduce((a, b) => a + b, 0);
+  const isTrashView = searchResults === null && selectedFolderRole === 'trash';
+  const selectedCount = selectedIds.size;
+  const allVisibleSelected =
+    displayMessages.length > 0 &&
+    displayMessages.every((m) => selectedIds.has(m.id));
+
+  const toggleSelectionMode = () => {
+    setSelectionMode((prev) => {
+      const next = !prev;
+      if (!next) {
+        setSelectedIds(new Set());
+        lastClickedIdxRef.current = null;
+        setConfirmPermanent(false);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setConfirmPermanent(false);
+    if (allVisibleSelected) {
+      setSelectedIds(new Set());
+      lastClickedIdxRef.current = null;
+      return;
+    }
+    setSelectedIds(new Set(displayMessages.map((m) => m.id)));
+  };
+
+  const handleToggleRowSelection = (index: number, id: string, shiftKey: boolean) => {
+    setConfirmPermanent(false);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastClickedIdxRef.current !== null) {
+        const start = Math.min(lastClickedIdxRef.current, index);
+        const end = Math.max(lastClickedIdxRef.current, index);
+        for (let i = start; i <= end; i += 1) {
+          const item = displayMessages[i];
+          if (item) next.add(item.id);
+        }
+      } else if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+    lastClickedIdxRef.current = index;
+  };
+
+  const handleBulkDelete = async (permanent: boolean) => {
+    if (selectedCount === 0 || deletingMessages) return;
+    const count = await bulkDeleteMessages(Array.from(selectedIds), permanent);
+    if (count > 0) {
+      setSelectedIds(new Set());
+      lastClickedIdxRef.current = null;
+      setConfirmPermanent(false);
+      setSelectionMode(false);
+    }
+  };
 
   const hasUnreadInCurrentScope = useMemo(() => {
     if (searchResults !== null) return false;
@@ -221,6 +303,19 @@ export function MessageListPane({
             </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={toggleSelectionMode}
+              title={selectionMode ? '退出多选模式' : '批量选择邮件'}
+              className={`flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer ${
+                selectionMode
+                  ? 'bg-[#007aff]/12 border-[#007aff]/35 text-[#007aff] dark:text-sky-300'
+                  : 'border-black/10 dark:border-white/12 text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/8'
+              }`}
+            >
+              <CheckSquare className="w-3 h-3" />
+              <span>{selectionMode ? '取消多选' : '多选'}</span>
+            </button>
             {searchResults === null && (
               <button
                 type="button"
@@ -247,6 +342,76 @@ export function MessageListPane({
             </button>
           </div>
         </div>
+
+        {selectionMode && (
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/4 dark:bg-white/6 border border-black/8 dark:border-white/10 text-[11px]">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={displayMessages.length === 0}
+                onClick={toggleSelectAllVisible}
+                className="inline-flex items-center gap-1 text-zinc-700 dark:text-zinc-200 hover:text-[#007aff] dark:hover:text-sky-300 font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {allVisibleSelected ? (
+                  <CheckSquare className="w-3.5 h-3.5 text-[#007aff]" />
+                ) : (
+                  <Square className="w-3.5 h-3.5 text-zinc-400" />
+                )}
+                <span>{allVisibleSelected ? '取消全选' : '全选'}</span>
+              </button>
+              <span className="text-zinc-500 dark:text-zinc-400 tabular-nums">
+                已选 {selectedCount} 封
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {isTrashView ? (
+                confirmPermanent ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={selectedCount === 0 || deletingMessages}
+                      onClick={() => void handleBulkDelete(true)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>确认彻底删除</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingMessages}
+                      onClick={() => setConfirmPermanent(false)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border border-black/10 dark:border-white/15 text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>取消</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={selectedCount === 0 || deletingMessages}
+                    onClick={() => setConfirmPermanent(true)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/12 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>彻底删除</span>
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  disabled={selectedCount === 0 || deletingMessages}
+                  onClick={() => void handleBulkDelete(false)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/12 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>移至废纸篓</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* macOS Sequoia Mail Capsule Categories (4 category pills support horizontal drag-to-reorder) */}
         {searchResults === null && (
@@ -432,6 +597,7 @@ export function MessageListPane({
               const msg = displayMessages[virtualRow.index];
               const acc = accountMap.get(msg.accountId);
               const selected = selectedMessageId === msg.id;
+              const checked = selectedIds.has(msg.id);
 
               return (
                 <div
@@ -448,19 +614,33 @@ export function MessageListPane({
                 >
                   <button
                     type="button"
-                    onClick={() => void selectMessage(msg.id)}
+                    onClick={(e) => {
+                      if (selectionMode) {
+                        handleToggleRowSelection(virtualRow.index, msg.id, e.shiftKey);
+                        return;
+                      }
+                      void selectMessage(msg.id);
+                    }}
                     className={`w-full h-full text-left px-2.5 py-2 rounded-xl transition flex flex-col justify-between cursor-pointer border ${
-                      selected
-                        ? 'bg-[#007aff] text-white border-transparent shadow-sm'
-                        : 'bg-transparent hover:bg-black/4 dark:hover:bg-white/6 border-transparent border-b-black/5 dark:border-b-white/5 text-zinc-900 dark:text-zinc-100'
+                      selectionMode && checked
+                        ? 'bg-[#007aff]/10 dark:bg-[#007aff]/20 border-[#007aff]/40 text-zinc-900 dark:text-zinc-100'
+                        : selected && !selectionMode
+                          ? 'bg-[#007aff] text-white border-transparent shadow-sm'
+                          : 'bg-transparent hover:bg-black/4 dark:hover:bg-white/6 border-transparent border-b-black/5 dark:border-b-white/5 text-zinc-900 dark:text-zinc-100'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
+                        {selectionMode &&
+                          (checked ? (
+                            <CheckSquare className="w-3.5 h-3.5 text-[#007aff] shrink-0" />
+                          ) : (
+                            <Square className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                          ))}
                         <span
                           className={`w-2 h-2 rounded-full shrink-0 ${
                             msg.isUnread
-                              ? selected
+                              ? selected && !selectionMode
                                 ? 'bg-white'
                                 : 'bg-[#007aff]'
                               : 'bg-transparent'
@@ -469,7 +649,10 @@ export function MessageListPane({
                         {acc && (
                           <span
                             className="w-1.5 h-3 rounded-full shrink-0"
-                            style={{ backgroundColor: selected ? '#ffffff' : acc.colorHex }}
+                            style={{
+                              backgroundColor:
+                                selected && !selectionMode ? '#ffffff' : acc.colorHex,
+                            }}
                             title={acc.email}
                           />
                         )}
@@ -485,19 +668,25 @@ export function MessageListPane({
                       <div className="flex items-center gap-1 shrink-0">
                         {msg.hasAttachments && (
                           <Paperclip
-                            className={`w-3 h-3 ${selected ? 'text-white/80' : 'text-zinc-400'}`}
+                            className={`w-3 h-3 ${
+                              selected && !selectionMode ? 'text-white/80' : 'text-zinc-400'
+                            }`}
                           />
                         )}
                         {msg.isFlagged && (
                           <Star
                             className={`w-3 h-3 fill-current ${
-                              selected ? 'text-amber-200' : 'text-orange-500'
+                              selected && !selectionMode
+                                ? 'text-amber-200'
+                                : 'text-orange-500'
                             }`}
                           />
                         )}
                         <span
                           className={`text-[11px] tabular-nums ${
-                            selected ? 'text-white/85' : 'text-zinc-400 dark:text-zinc-500'
+                            selected && !selectionMode
+                              ? 'text-white/85'
+                              : 'text-zinc-400 dark:text-zinc-500'
                           }`}
                         >
                           {formatRelativeTime(msg.receivedAt)}
@@ -508,14 +697,20 @@ export function MessageListPane({
                     <div
                       className={`text-[12.5px] truncate pl-3.5 ${
                         msg.isUnread ? 'font-semibold' : 'font-normal'
-                      } ${selected ? 'text-white' : 'text-zinc-800 dark:text-zinc-200'}`}
+                      } ${
+                        selected && !selectionMode
+                          ? 'text-white'
+                          : 'text-zinc-800 dark:text-zinc-200'
+                      }`}
                     >
                       {msg.subject}
                     </div>
 
                     <div
                       className={`text-[11.5px] truncate pl-3.5 ${
-                        selected ? 'text-white/80' : 'text-zinc-500 dark:text-zinc-400'
+                        selected && !selectionMode
+                          ? 'text-white/80'
+                          : 'text-zinc-500 dark:text-zinc-400'
                       }`}
                     >
                       {msg.snippet}

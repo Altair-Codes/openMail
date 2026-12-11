@@ -122,6 +122,13 @@ pub struct MarkAllReadInput {
     pub flagged_only: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkDeleteMessagesInput {
+    pub ids: Vec<String>,
+    pub permanent: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PagedMessages {

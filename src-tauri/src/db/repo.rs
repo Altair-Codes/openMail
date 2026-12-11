@@ -1,14 +1,15 @@
 use rusqlite::{params, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::db::search::upsert_fts_cjk_entry;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AccountSummary, AppSettings, AttachmentMeta, ComposeAttachmentInput, EmailParticipant,
-    FolderSummary, MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary, OutboxItem,
-    PagedMessages, SendEmailInput, UpdateAccountInput, WindowBoundsState,
+    AccountSummary, AppSettings, AttachmentMeta, BulkDeleteMessagesInput, ComposeAttachmentInput,
+    EmailParticipant, FolderSummary, MarkAllReadInput, MessageDetail, MessageListQuery,
+    MessageSummary, OutboxItem, PagedMessages, SendEmailInput, UpdateAccountInput,
+    WindowBoundsState,
 };
 use crate::security::file_crypto::FileCrypto;
 
@@ -952,6 +953,113 @@ impl Database {
             params![target_folder_role, id],
         )?;
         Ok(info)
+    }
+
+    pub fn bulk_delete_messages(
+        &self,
+        input: &BulkDeleteMessagesInput,
+    ) -> AppResult<Vec<(String, String, i64)>> {
+        let mut seen = HashSet::new();
+        let unique_ids: Vec<&str> = input
+            .ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && seen.insert(*s))
+            .collect();
+        if unique_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut affected: Vec<(String, String, i64)> = Vec::new();
+        let mut files_to_remove: Vec<String> = Vec::new();
+
+        {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+
+            if !input.permanent {
+                for id in unique_ids {
+                    let row: Option<(String, String, i64)> = tx
+                        .query_row(
+                            "SELECT account_id, folder_role, uid FROM messages WHERE id = ?1",
+                            params![id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    let Some((account_id, old_role, uid)) = row else {
+                        continue;
+                    };
+                    if old_role == "trash" {
+                        continue;
+                    }
+
+                    let conflict: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM messages WHERE account_id = ?1 AND folder_role = 'trash' AND uid = ?2 LIMIT 1",
+                            params![account_id, uid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+
+                    if conflict.is_some() {
+                        let min_uid: i64 = tx.query_row(
+                            "SELECT COALESCE(MIN(uid), 0) FROM messages WHERE account_id = ?1 AND folder_role = 'trash'",
+                            params![account_id],
+                            |r| r.get(0),
+                        )?;
+                        let temp_uid = if min_uid <= 0 { min_uid - 1 } else { -1 };
+                        tx.execute(
+                            "UPDATE messages SET folder_role = 'trash', uid = ?1 WHERE id = ?2",
+                            params![temp_uid, id],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE messages SET folder_role = 'trash' WHERE id = ?1",
+                            params![id],
+                        )?;
+                    }
+                    affected.push((account_id, old_role, uid));
+                }
+            } else {
+                for id in unique_ids {
+                    let row: Option<(String, String, i64, Option<String>)> = tx
+                        .query_row(
+                            "SELECT account_id, folder_role, uid, body_html_path FROM messages WHERE id = ?1",
+                            params![id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()?;
+                    let Some((account_id, folder_role, uid, body_html_path)) = row else {
+                        continue;
+                    };
+
+                    tx.execute(
+                        "DELETE FROM messages_fts_cjk WHERE message_id = ?1",
+                        params![id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM attachments WHERE message_id = ?1",
+                        params![id],
+                    )?;
+                    tx.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
+
+                    if let Some(path) = body_html_path.filter(|p| !p.trim().is_empty()) {
+                        files_to_remove.push(path);
+                    }
+                    affected.push((account_id, folder_role, uid));
+                }
+            }
+
+            tx.commit()?;
+        }
+
+        if input.permanent {
+            for path in files_to_remove {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+        Ok(affected)
     }
 
     pub fn get_attachment_info(&self, attachment_id: &str) -> AppResult<(AttachmentMeta, String, i64, Option<String>)> {

@@ -9,7 +9,7 @@ use crate::db::Database;
 use crate::mail::imap_client::{discover_and_store_folders, open_imap_session};
 use crate::mail::imap_worker::{format_imap_uid_chunks, sync_single_folder, SyncManager};
 use crate::mail::smtp_router::OutboxRouter;
-use crate::models::{MarkAllReadInput, SendEmailInput};
+use crate::models::{BulkDeleteMessagesInput, MarkAllReadInput, SendEmailInput};
 use crate::privacy::img_proxy::fetch_remote_image_stripped;
 use crate::security::file_crypto::FileCrypto;
 use crate::security::vault::{AccountSecret, MemoryVault, VaultStore};
@@ -1395,6 +1395,137 @@ async fn imap_without_idle_support_falls_back_to_noop_polling_and_stays_online()
     sync_mgr.stop_worker("acc-bad-idle");
     srv1.abort();
     srv2.abort();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bulk_delete_messages_handles_trash_uid_conflict_and_permanent_cleanup() {
+    let dir = temp_test_dir("bulk-delete");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+    let crypto = FileCrypto::derive_from_master(&master).unwrap();
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+
+    db.insert_or_update_account(&NewAccountRecord {
+        id: "acc-del".to_string(),
+        display_name: "Del Test".to_string(),
+        email: "del@example.com".to_string(),
+        provider: "custom".to_string(),
+        auth_type: "app_password".to_string(),
+        credential_key: "openmail:acc-del".to_string(),
+        imap_host: "imap.example.com".to_string(),
+        imap_port: 993,
+        smtp_host: "smtp.example.com".to_string(),
+        smtp_port: 465,
+        proxy_url: None,
+        auto_append_sent: false,
+        signature: String::new(),
+        color_hex: "#007aff".to_string(),
+    })
+    .unwrap();
+
+    let body_file = dir.join("m1.enc");
+    crypto.write_encrypted_file(&body_file, b"<p>Secret</p>").unwrap();
+    let body_path_str = body_file.to_string_lossy().to_string();
+
+    {
+        let conn = db.lock().unwrap();
+        // m-inbox-conflict 与 m-trash-existing 故意共用 uid=101，验证移至废纸篓时不触发 UNIQUE 冲突
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_role, uid, category, sender_name, sender_email, recipients_json, subject, snippet, body_text, body_html_path, received_at, is_unread, is_flagged, has_attachments)
+             VALUES ('m-inbox-conflict', 'acc-del', 'inbox', 101, 'primary', 'A', 'a@example.com', '[]', 'Subj1', '', 'Body1', ?1, 1700000001, 1, 0, 1)",
+            rusqlite::params![body_path_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_role, uid, category, sender_name, sender_email, recipients_json, subject, snippet, body_text, received_at, is_unread, is_flagged, has_attachments)
+             VALUES ('m-inbox-2', 'acc-del', 'inbox', 102, 'primary', 'B', 'b@example.com', '[]', 'Subj2', '', 'Body2', 1700000002, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_role, uid, category, sender_name, sender_email, recipients_json, subject, snippet, body_text, received_at, is_unread, is_flagged, has_attachments)
+             VALUES ('m-trash-existing', 'acc-del', 'trash', 101, 'primary', 'C', 'c@example.com', '[]', 'OldTrash', '', '', 1700000000, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages_fts_cjk(message_id, tokens) VALUES ('m-inbox-conflict', 'subj1 body1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attachments (id, message_id, account_id, part_id, filename, mime_type, size_bytes, is_inline)
+             VALUES ('att-1', 'm-inbox-conflict', 'acc-del', '0', 'doc.pdf', 'application/pdf', 123, 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 1. 批量移至废纸篓（含已在 trash 的 ID 与重复 ID）
+    let moved = db
+        .bulk_delete_messages(&BulkDeleteMessagesInput {
+            ids: vec![
+                "m-inbox-conflict".to_string(),
+                "m-inbox-2".to_string(),
+                "m-inbox-2".to_string(),
+                "m-trash-existing".to_string(),
+                "missing-id".to_string(),
+            ],
+            permanent: false,
+        })
+        .unwrap();
+    assert_eq!(moved.len(), 2);
+
+    // 重复移至废纸篓应幂等返回空
+    let moved_again = db
+        .bulk_delete_messages(&BulkDeleteMessagesInput {
+            ids: vec!["m-inbox-conflict".to_string(), "m-inbox-2".to_string()],
+            permanent: false,
+        })
+        .unwrap();
+    assert!(moved_again.is_empty());
+
+    // 2. 批量彻底删除
+    let purged = db
+        .bulk_delete_messages(&BulkDeleteMessagesInput {
+            ids: vec![
+                "m-inbox-conflict".to_string(),
+                "m-inbox-2".to_string(),
+                "m-trash-existing".to_string(),
+            ],
+            permanent: true,
+        })
+        .unwrap();
+    assert_eq!(purged.len(), 3);
+    assert!(!body_file.exists(), "encrypted body cache file must be removed");
+
+    {
+        let conn = db.lock().unwrap();
+        let msg_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE account_id = 'acc-del'", [], |r| r.get(0))
+            .unwrap();
+        let fts_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_fts_cjk WHERE message_id = 'm-inbox-conflict'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let att_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM attachments WHERE message_id = 'm-inbox-conflict'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(msg_cnt, 0);
+        assert_eq!(fts_cnt, 0);
+        assert_eq!(att_cnt, 0);
+    }
+
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

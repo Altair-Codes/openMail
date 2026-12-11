@@ -116,6 +116,11 @@ export interface MarkAllReadInput {
   flaggedOnly: boolean;
 }
 
+export interface BulkDeleteMessagesInput {
+  ids: string[];
+  permanent: boolean;
+}
+
 export interface PagedMessages {
   items: MessageSummary[];
   total: number;

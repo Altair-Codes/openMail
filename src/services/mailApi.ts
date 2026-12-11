@@ -5,6 +5,7 @@ import type {
   AppPasswordAccountInput,
   AppSettings,
   AuthStatusEventPayload,
+  BulkDeleteMessagesInput,
   FolderRole,
   FolderSummary,
   HealthReport,
@@ -523,6 +524,36 @@ export const mailApi = {
       return;
     }
     return invoke<void>('message_move', { id, targetFolder });
+  },
+
+  async messagesBulkDelete(
+    input: BulkDeleteMessagesInput,
+    demoMode: boolean,
+  ): Promise<number> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const idSet = new Set(input.ids.map((s) => s.trim()).filter(Boolean));
+      if (idSet.size === 0) return 0;
+
+      let count = 0;
+      if (input.permanent) {
+        const before = sb.messages.length;
+        sb.messages = sb.messages.filter((m) => !idSet.has(m.id));
+        count = before - sb.messages.length;
+      } else {
+        for (const m of sb.messages) {
+          if (idSet.has(m.id) && m.folderRole !== 'trash') {
+            m.folderRole = 'trash';
+            count += 1;
+          }
+        }
+      }
+      if (count > 0) {
+        sb.recalcUnread();
+      }
+      return count;
+    }
+    return invoke<number>('messages_bulk_delete', { input });
   },
 
   async attachmentDownload(

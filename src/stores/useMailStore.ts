@@ -58,6 +58,7 @@ interface MailState {
   loadingList: boolean;
   syncing: boolean;
   markingAllRead: boolean;
+  deletingMessages: boolean;
   allowRemoteImagesByMsgId: Record<string, boolean>;
   toast: string | null;
 
@@ -75,6 +76,7 @@ interface MailState {
   markAllRead: () => Promise<void>;
   toggleMessageFlagged: (id: string) => Promise<void>;
   moveMessage: (id: string, targetFolder: FolderRole) => Promise<void>;
+  bulkDeleteMessages: (ids: string[], permanent?: boolean) => Promise<number>;
   loadMoreMessages: () => Promise<void>;
   runSearch: (keyword: string) => Promise<void>;
   clearSearch: () => void;
@@ -159,6 +161,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   loadingList: false,
   syncing: false,
   markingAllRead: false,
+  deletingMessages: false,
   allowRemoteImagesByMsgId: {},
   toast: null,
 
@@ -427,6 +430,43 @@ export const useMailStore = create<MailState>((set, get) => ({
     }
     await get().refreshData();
     get().showToast(`已移至${targetFolder === 'trash' ? '废纸篓' : targetFolder === 'archive' ? '归档' : targetFolder}`);
+  },
+
+  bulkDeleteMessages: async (ids, permanent = false) => {
+    if (get().deletingMessages || ids.length === 0) return 0;
+    const { settings, selectedMessageId, searchResults } = get();
+    set({ deletingMessages: true });
+    try {
+      const count = await mailApi.messagesBulkDelete(
+        { ids, permanent },
+        settings.demoMode,
+      );
+      const idSet = new Set(ids);
+      if (selectedMessageId && idSet.has(selectedMessageId)) {
+        set({ selectedMessageId: null, selectedMessageDetail: null });
+      }
+      if (searchResults !== null) {
+        set({
+          searchResults: searchResults.filter((m) => !idSet.has(m.id)),
+        });
+      }
+      await get().refreshData();
+      if (count > 0) {
+        get().showToast(
+          permanent
+            ? `已彻底删除 ${count} 封邮件`
+            : `已将 ${count} 封邮件移至废纸篓`,
+        );
+      } else {
+        get().showToast('没有可删除的邮件');
+      }
+      return count;
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+      return 0;
+    } finally {
+      set({ deletingMessages: false });
+    }
   },
 
   loadMoreMessages: async () => {

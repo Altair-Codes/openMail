@@ -676,6 +676,119 @@ impl SyncManager {
         Ok(())
     }
 
+    pub async fn move_remote_messages_bulk(
+        &self,
+        account: &AccountSummary,
+        from_role: &str,
+        uids: &[i64],
+        to_role: &str,
+    ) -> AppResult<()> {
+        if from_role == to_role {
+            return Ok(());
+        }
+        let chunks = format_imap_uid_chunks(uids, 200);
+        if chunks.is_empty() {
+            return Ok(());
+        }
+
+        let from_remote = self
+            .db
+            .get_folder_remote_name(&account.id, from_role)?
+            .unwrap_or_else(|| "INBOX".to_string());
+        let to_remote = self
+            .db
+            .get_folder_remote_name(&account.id, to_role)?
+            .unwrap_or_else(|| match to_role {
+                "trash" => "Trash".to_string(),
+                "archive" => "Archive".to_string(),
+                "junk" => "Junk".to_string(),
+                _ => "INBOX".to_string(),
+            });
+
+        let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        session
+            .select(&from_remote)
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+
+        let mut need_expunge = false;
+        for seq_set in chunks {
+            if session.uid_mv(&seq_set, &to_remote).await.is_err() {
+                session
+                    .uid_copy(&seq_set, &to_remote)
+                    .await
+                    .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+                let s = session
+                    .uid_store(&seq_set, "+FLAGS.SILENT (\\Deleted)")
+                    .await
+                    .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+                let _: Vec<_> = s
+                    .try_collect()
+                    .await
+                    .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+                need_expunge = true;
+            }
+        }
+        if need_expunge {
+            let exp = session
+                .expunge()
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+            let _: Vec<_> = exp
+                .try_collect()
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+        }
+
+        let _ = session.logout().await;
+        Ok(())
+    }
+
+    pub async fn expunge_remote_messages_bulk(
+        &self,
+        account: &AccountSummary,
+        folder_role: &str,
+        uids: &[i64],
+    ) -> AppResult<()> {
+        let chunks = format_imap_uid_chunks(uids, 200);
+        if chunks.is_empty() {
+            return Ok(());
+        }
+
+        let remote_name = self
+            .db
+            .get_folder_remote_name(&account.id, folder_role)?
+            .unwrap_or_else(|| "Trash".to_string());
+
+        let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        session
+            .select(&remote_name)
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+
+        for seq_set in chunks {
+            let s = session
+                .uid_store(&seq_set, "+FLAGS.SILENT (\\Deleted)")
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+            let _: Vec<_> = s
+                .try_collect()
+                .await
+                .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+        }
+        let exp = session
+            .expunge()
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+        let _: Vec<_> = exp
+            .try_collect()
+            .await
+            .map_err(|e| AppError::MailProtocol(e.to_string()))?;
+
+        let _ = session.logout().await;
+        Ok(())
+    }
+
     pub async fn fetch_and_cache_attachment(
         &self,
         attachment_id: &str,

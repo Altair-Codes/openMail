@@ -14,9 +14,9 @@ use crate::mail::imap_client::test_account_health;
 use crate::mail::imap_worker::SyncManager;
 use crate::mail::smtp_router::OutboxRouter;
 use crate::models::{
-    AccountSummary, AppPasswordAccountInput, AppSettings, FolderSummary, HealthReport,
-    MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages,
-    SendEmailInput, UpdateAccountInput,
+    AccountSummary, AppPasswordAccountInput, AppSettings, BulkDeleteMessagesInput, FolderSummary,
+    HealthReport, MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary, OutboxItem,
+    PagedMessages, SendEmailInput, UpdateAccountInput,
 };
 use crate::platform::window::open_compose_window;
 use crate::security::file_crypto::FileCrypto;
@@ -420,6 +420,45 @@ pub async fn message_move(
         });
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn messages_bulk_delete(
+    state: State<'_, AppState>,
+    input: BulkDeleteMessagesInput,
+) -> AppResult<usize> {
+    let affected = state.db.bulk_delete_messages(&input)?;
+    let count = affected.len();
+    if count > 0 {
+        let mut grouped: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+        for (account_id, folder_role, uid) in affected {
+            if uid > 0 {
+                grouped
+                    .entry((account_id, folder_role))
+                    .or_default()
+                    .push(uid);
+            }
+        }
+        let permanent = input.permanent;
+        for ((account_id, folder_role), uids) in grouped {
+            if let Ok(account) = state.db.get_account(&account_id) {
+                let sync = state.sync_manager.clone();
+                tokio::spawn(async move {
+                    let res = if permanent {
+                        sync.expunge_remote_messages_bulk(&account, &folder_role, &uids)
+                            .await
+                    } else {
+                        sync.move_remote_messages_bulk(&account, &folder_role, &uids, "trash")
+                            .await
+                    };
+                    if let Err(err) = res {
+                        warn!("批量同步远端删除状态失败 ({account_id}/{folder_role}): {err}");
+                    }
+                });
+            }
+        }
+    }
+    Ok(count)
 }
 
 #[tauri::command]

@@ -501,4 +501,45 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       screen.getByRole('button', { name: '立即下载并重启更新' }),
     ).toBeInTheDocument();
   });
+
+  it('supports multi-select bulk move to trash and permanent delete in MessageListPane', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    const initialInboxCount = useMailStore.getState().messages.length;
+    expect(initialInboxCount).toBeGreaterThan(0);
+
+    render(<MessageListPane width={376} />);
+
+    // 1. 进入多选 -> 全选 -> 移至废纸篓
+    fireEvent.click(screen.getByRole('button', { name: '多选' }));
+    fireEvent.click(screen.getByRole('button', { name: '全选' }));
+    expect(screen.getByText(`已选 ${initialInboxCount} 封`)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '移至废纸篓' }));
+    await waitFor(() => {
+      expect(useMailStore.getState().messages).toHaveLength(0);
+      expect(useMailStore.getState().toast).toMatch(/已将 \d+ 封邮件移至废纸篓/);
+    });
+
+    // 2. 切到废纸篓 -> 多选 -> 全选 -> 彻底删除二次确认 -> 确认彻底删除
+    await useMailStore.getState().selectScope(null, 'trash');
+    await waitFor(() => {
+      expect(useMailStore.getState().messages.length).toBe(initialInboxCount);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '多选' }));
+    fireEvent.click(screen.getByRole('button', { name: '全选' }));
+    fireEvent.click(screen.getByRole('button', { name: '彻底删除' }));
+
+    const confirmBtn = screen.getByRole('button', { name: '确认彻底删除' });
+    expect(confirmBtn).toBeInTheDocument();
+    expect(useMailStore.getState().messages.length).toBe(initialInboxCount);
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(useMailStore.getState().messages).toHaveLength(0);
+      expect(useMailStore.getState().toast).toMatch(/已彻底删除 \d+ 封邮件/);
+    });
+  });
 });

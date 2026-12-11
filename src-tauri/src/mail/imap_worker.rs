@@ -629,6 +629,30 @@ impl SyncManager {
         Ok(())
     }
 
+    async fn resolve_remote_folder_name(
+        &self,
+        session: &mut ImapSession,
+        account: &AccountSummary,
+        role: &str,
+    ) -> AppResult<String> {
+        if let Some(name) = self.db.get_folder_remote_name(&account.id, role)? {
+            return Ok(name);
+        }
+
+        let _ = discover_and_store_folders(session, &self.db, &account.id).await;
+        if let Some(name) = self.db.get_folder_remote_name(&account.id, role)? {
+            return Ok(name);
+        }
+
+        Ok(match role {
+            "trash" if account.provider == "gmail" => "[Gmail]/Trash".to_string(),
+            "trash" => "Trash".to_string(),
+            "archive" => "Archive".to_string(),
+            "junk" => "Junk".to_string(),
+            _ => "INBOX".to_string(),
+        })
+    }
+
     pub async fn move_remote_message(
         &self,
         account: &AccountSummary,
@@ -636,21 +660,14 @@ impl SyncManager {
         uid: i64,
         to_role: &str,
     ) -> AppResult<()> {
-        let from_remote = self
-            .db
-            .get_folder_remote_name(&account.id, from_role)?
-            .unwrap_or_else(|| "INBOX".to_string());
-        let to_remote = self
-            .db
-            .get_folder_remote_name(&account.id, to_role)?
-            .unwrap_or_else(|| match to_role {
-                "trash" => "Trash".to_string(),
-                "archive" => "Archive".to_string(),
-                "junk" => "Junk".to_string(),
-                _ => "INBOX".to_string(),
-            });
-
         let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        let from_remote = self
+            .resolve_remote_folder_name(&mut session, account, from_role)
+            .await?;
+        let to_remote = self
+            .resolve_remote_folder_name(&mut session, account, to_role)
+            .await?;
+
         session
             .select(&from_remote)
             .await
@@ -691,21 +708,14 @@ impl SyncManager {
             return Ok(());
         }
 
-        let from_remote = self
-            .db
-            .get_folder_remote_name(&account.id, from_role)?
-            .unwrap_or_else(|| "INBOX".to_string());
-        let to_remote = self
-            .db
-            .get_folder_remote_name(&account.id, to_role)?
-            .unwrap_or_else(|| match to_role {
-                "trash" => "Trash".to_string(),
-                "archive" => "Archive".to_string(),
-                "junk" => "Junk".to_string(),
-                _ => "INBOX".to_string(),
-            });
-
         let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        let from_remote = self
+            .resolve_remote_folder_name(&mut session, account, from_role)
+            .await?;
+        let to_remote = self
+            .resolve_remote_folder_name(&mut session, account, to_role)
+            .await?;
+
         session
             .select(&from_remote)
             .await
@@ -755,12 +765,11 @@ impl SyncManager {
             return Ok(());
         }
 
-        let remote_name = self
-            .db
-            .get_folder_remote_name(&account.id, folder_role)?
-            .unwrap_or_else(|| "Trash".to_string());
-
         let (mut session, _) = open_imap_session(account, &self.vault).await?;
+        let remote_name = self
+            .resolve_remote_folder_name(&mut session, account, folder_role)
+            .await?;
+
         session
             .select(&remote_name)
             .await

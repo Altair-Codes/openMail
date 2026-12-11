@@ -121,6 +121,7 @@ export function MessageListPane({
     selectMessage,
     markAllRead,
     bulkDeleteMessages,
+    emptyTrash,
     loadMoreMessages,
     reorderCategories,
     syncNow,
@@ -132,11 +133,13 @@ export function MessageListPane({
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [confirmPermanent, setConfirmPermanent] = useState(false);
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
 
   useEffect(() => {
     setSelectedIds(new Set());
     lastClickedIdxRef.current = null;
     setConfirmPermanent(false);
+    setConfirmEmptyTrash(false);
   }, [
     selectedAccountId,
     selectedFolderRole,
@@ -202,6 +205,7 @@ export function MessageListPane({
     displayMessages.every((m) => selectedIds.has(m.id));
 
   const toggleSelectionMode = () => {
+    setConfirmEmptyTrash(false);
     setSelectionMode((prev) => {
       const next = !prev;
       if (!next) {
@@ -407,6 +411,52 @@ export function MessageListPane({
                 >
                   <Trash2 className="w-3 h-3" />
                   <span>移至废纸篓</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {isTrashView && !selectionMode && totalMessages > 0 && (
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-rose-500/8 dark:bg-rose-500/12 border border-rose-500/20 text-[11px]">
+            <span className="text-zinc-600 dark:text-zinc-300 truncate">
+              {currentAccount
+                ? `清空 ${currentAccount.displayName} 废纸篓`
+                : '清空所有账号废纸篓'}
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {confirmEmptyTrash ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={deletingMessages}
+                    onClick={() => {
+                      void emptyTrash().then(() => setConfirmEmptyTrash(false));
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>确认清空</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingMessages}
+                    onClick={() => setConfirmEmptyTrash(false)}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border border-black/10 dark:border-white/15 text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                    <span>取消</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={deletingMessages}
+                  onClick={() => setConfirmEmptyTrash(true)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/12 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>清空废纸篓</span>
                 </button>
               )}
             </div>

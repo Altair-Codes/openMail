@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use crate::db::repo::NewAccountRecord;
+use crate::db::repo::{NewAccountRecord, NewAttachmentRecord, NewMessageRecord};
 use crate::db::search::search_messages_fts;
 use crate::db::Database;
 use crate::mail::imap_client::{discover_and_store_folders, open_imap_session};
@@ -1524,6 +1524,224 @@ fn bulk_delete_messages_handles_trash_uid_conflict_and_permanent_cleanup() {
         assert_eq!(msg_cnt, 0);
         assert_eq!(fts_cnt, 0);
         assert_eq!(att_cnt, 0);
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn empty_trash_respects_account_scope_cleans_caches_and_preserves_other_folders() {
+    let dir = temp_test_dir("empty-trash");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+    let crypto = FileCrypto::derive_from_master(&master).unwrap();
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+
+    for (acc_id, email) in [("acc-1", "a1@example.com"), ("acc-2", "a2@example.com")] {
+        db.insert_or_update_account(&NewAccountRecord {
+            id: acc_id.to_string(),
+            display_name: acc_id.to_string(),
+            email: email.to_string(),
+            provider: "custom".to_string(),
+            auth_type: "app_password".to_string(),
+            credential_key: format!("openmail:{acc_id}"),
+            imap_host: "imap.example.com".to_string(),
+            imap_port: 993,
+            smtp_host: "smtp.example.com".to_string(),
+            smtp_port: 465,
+            proxy_url: None,
+            auto_append_sent: false,
+            signature: String::new(),
+            color_hex: "#007aff".to_string(),
+        })
+        .unwrap();
+    }
+
+    let trash1_file = dir.join("trash1.enc");
+    crypto.write_encrypted_file(&trash1_file, b"<p>Trash1</p>").unwrap();
+    let trash1_path = trash1_file.to_string_lossy().to_string();
+
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_role, uid, category, sender_name, sender_email, recipients_json, subject, snippet, body_text, body_html_path, received_at, is_unread, is_flagged, has_attachments)
+             VALUES ('m-t1', 'acc-1', 'trash', 101, 'primary', 'S1', 's1@example.com', '[]', 'Trash1', '', 'Trash1Body', ?1, 1700000001, 0, 0, 1)",
+            rusqlite::params![trash1_path],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_role, uid, category, sender_name, sender_email, recipients_json, subject, snippet, body_text, received_at, is_unread, is_flagged, has_attachments)
+             VALUES ('m-i1', 'acc-1', 'inbox', 102, 'primary', 'S1', 's1@example.com', '[]', 'Inbox1', '', '', 1700000002, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_role, uid, category, sender_name, sender_email, recipients_json, subject, snippet, body_text, received_at, is_unread, is_flagged, has_attachments)
+             VALUES ('m-t2', 'acc-2', 'trash', 201, 'primary', 'S2', 's2@example.com', '[]', 'Trash2', '', '', 1700000003, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, account_id, folder_role, uid, category, sender_name, sender_email, recipients_json, subject, snippet, body_text, received_at, is_unread, is_flagged, has_attachments)
+             VALUES ('m-i2', 'acc-2', 'inbox', 202, 'primary', 'S2', 's2@example.com', '[]', 'Inbox2', '', '', 1700000004, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages_fts_cjk(message_id, tokens) VALUES ('m-t1', 'trash1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attachments (id, message_id, account_id, part_id, filename, mime_type, size_bytes, is_inline)
+             VALUES ('att-t1', 'm-t1', 'acc-1', '0', 't.txt', 'text/plain', 10, 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 1. 仅清空 acc-1 废纸篓
+    let cleared1 = db.empty_trash(Some("acc-1")).unwrap();
+    assert_eq!(cleared1, vec![("acc-1".to_string(), "trash".to_string(), 101)]);
+    assert!(!trash1_file.exists(), "acc-1 trash body cache file must be removed");
+    assert!(db.empty_trash(Some("acc-1")).unwrap().is_empty());
+
+    // 2. 清空全部账号废纸篓（应只剩 acc-2 的废纸篓，且两个账号 inbox 均完好）
+    let cleared_all = db.empty_trash(None).unwrap();
+    assert_eq!(cleared_all, vec![("acc-2".to_string(), "trash".to_string(), 201)]);
+
+    {
+        let conn = db.lock().unwrap();
+        let remaining_trash: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE folder_role = 'trash'", [], |r| r.get(0))
+            .unwrap();
+        let remaining_inbox: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE folder_role = 'inbox'", [], |r| r.get(0))
+            .unwrap();
+        let fts_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_fts_cjk WHERE message_id = 'm-t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let att_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM attachments WHERE message_id = 'm-t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_trash, 0);
+        assert_eq!(remaining_inbox, 2);
+        assert_eq!(fts_cnt, 0);
+        assert_eq!(att_cnt, 0);
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upsert_message_avoids_pk_collision_after_message_moved_to_trash() {
+    let dir = temp_test_dir("pk-collision");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+
+    db.insert_or_update_account(&NewAccountRecord {
+        id: "acc-pk".to_string(),
+        display_name: "PK Test".to_string(),
+        email: "pk@gmail.com".to_string(),
+        provider: "gmail".to_string(),
+        auth_type: "oauth2".to_string(),
+        credential_key: "openmail:acc-pk".to_string(),
+        imap_host: "imap.gmail.com".to_string(),
+        imap_port: 993,
+        smtp_host: "smtp.gmail.com".to_string(),
+        smtp_port: 587,
+        proxy_url: None,
+        auto_append_sent: false,
+        signature: String::new(),
+        color_hex: "#4285f4".to_string(),
+    })
+    .unwrap();
+
+    let make_msg = || NewMessageRecord {
+        id: "acc-pk:inbox:101".to_string(),
+        account_id: "acc-pk".to_string(),
+        folder_role: "inbox".to_string(),
+        uid: 101,
+        message_id: Some("<pk-101@gmail.com>".to_string()),
+        thread_id: None,
+        category: "primary".to_string(),
+        sender_name: Some("Sender".to_string()),
+        sender_email: "sender@example.com".to_string(),
+        recipients: vec![],
+        subject: "Subject 101".to_string(),
+        snippet: "Snippet".to_string(),
+        body_text: "Body".to_string(),
+        body_html_path: None,
+        received_at: 1700000101,
+        is_unread: true,
+        is_flagged: false,
+        attachments: vec![NewAttachmentRecord {
+            id: "acc-pk:inbox:101:att:0".to_string(),
+            part_id: "0".to_string(),
+            filename: "file.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size_bytes: 5,
+            content_id: None,
+            is_inline: false,
+            local_cache_path: None,
+        }],
+    };
+
+    assert!(db.upsert_message(&make_msg()).unwrap());
+
+    // 移至废纸篓后，该记录 folder_role 变为 trash，但 id 仍保留 acc-pk:inbox:101
+    let moved = db
+        .bulk_delete_messages(&BulkDeleteMessagesInput {
+            ids: vec!["acc-pk:inbox:101".to_string()],
+            permanent: false,
+        })
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+
+    // 后台同步再次拉到相同 (acc-pk, inbox, 101) 时不得触发 messages.id 或 attachments.id 唯一键冲突
+    assert!(db.upsert_message(&make_msg()).unwrap());
+    // 再次同步同一 (acc-pk, inbox, 101) 应命中 existing_id 更新且返回 false
+    assert!(!db.upsert_message(&make_msg()).unwrap());
+
+    {
+        let conn = db.lock().unwrap();
+        let inbox_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'acc-pk' AND folder_role = 'inbox'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let trash_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE account_id = 'acc-pk' AND folder_role = 'trash'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let att_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM attachments WHERE account_id = 'acc-pk'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox_cnt, 1);
+        assert_eq!(trash_cnt, 1);
+        assert_eq!(att_cnt, 2);
     }
 
     drop(db);

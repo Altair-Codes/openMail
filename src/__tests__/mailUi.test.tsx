@@ -542,4 +542,31 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       expect(useMailStore.getState().toast).toMatch(/已彻底删除 \d+ 封邮件/);
     });
   });
+
+  it('supports one-click empty trash with inline confirmation in MessageListPane', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    const inboxIds = useMailStore.getState().messages.map((m) => m.id);
+    expect(inboxIds.length).toBeGreaterThan(0);
+    await useMailStore.getState().bulkDeleteMessages(inboxIds, false);
+    await useMailStore.getState().selectScope(null, 'trash');
+
+    render(<MessageListPane width={376} />);
+
+    const emptyBtn = screen.getByRole('button', { name: '清空废纸篓' });
+    expect(emptyBtn).toBeInTheDocument();
+
+    fireEvent.click(emptyBtn);
+    const confirmEmptyBtn = screen.getByRole('button', { name: '确认清空' });
+    expect(confirmEmptyBtn).toBeInTheDocument();
+    expect(useMailStore.getState().messages.length).toBe(inboxIds.length);
+
+    fireEvent.click(confirmEmptyBtn);
+    await waitFor(() => {
+      expect(useMailStore.getState().messages).toHaveLength(0);
+      expect(screen.queryByRole('button', { name: '清空废纸篓' })).not.toBeInTheDocument();
+      expect(useMailStore.getState().toast).toMatch(/已清空废纸篓（共 \d+ 封邮件）/);
+    });
+  });
 });

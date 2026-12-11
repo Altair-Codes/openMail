@@ -521,7 +521,23 @@ impl Database {
             .optional()?;
 
         let is_new = existing_id.is_none();
-        let target_id = existing_id.unwrap_or_else(|| msg.id.clone());
+        let target_id = match existing_id {
+            Some(id) => id,
+            None => {
+                let id_taken: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM messages WHERE id = ?1 LIMIT 1",
+                        params![msg.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if id_taken.is_some() {
+                    format!("{}:{}", msg.id, uuid::Uuid::new_v4().simple())
+                } else {
+                    msg.id.clone()
+                }
+            }
+        };
 
         tx.execute(
             "
@@ -569,15 +585,20 @@ impl Database {
 
         tx.execute("DELETE FROM attachments WHERE message_id = ?1", params![target_id])?;
         for att in &msg.attachments {
+            let att_id = if target_id == msg.id {
+                att.id.clone()
+            } else {
+                format!("{target_id}:att:{}", att.part_id)
+            };
             tx.execute(
                 "
-                INSERT INTO attachments (
+                INSERT OR REPLACE INTO attachments (
                   id, message_id, account_id, part_id, filename, mime_type,
                   size_bytes, content_id, is_inline, local_cache_path
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                 ",
                 params![
-                    att.id,
+                    att_id,
                     target_id,
                     msg.account_id,
                     att.part_id,
@@ -1057,6 +1078,82 @@ impl Database {
             for path in files_to_remove {
                 let _ = std::fs::remove_file(path);
             }
+        }
+
+        Ok(affected)
+    }
+
+    pub fn empty_trash(&self, account_id: Option<&str>) -> AppResult<Vec<(String, String, i64)>> {
+        let account_filter = account_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut affected: Vec<(String, String, i64)> = Vec::new();
+        let mut files_to_remove: Vec<String> = Vec::new();
+
+        {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+
+            {
+                let mut stmt = tx.prepare(
+                    "
+                    SELECT account_id, folder_role, uid, body_html_path
+                    FROM messages
+                    WHERE folder_role = 'trash'
+                      AND (?1 IS NULL OR account_id = ?1)
+                    ",
+                )?;
+                let rows = stmt.query_map(params![account_filter], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (acc, role, uid, body_html_path) = row?;
+                    affected.push((acc, role, uid));
+                    if let Some(path) = body_html_path.filter(|p| !p.trim().is_empty()) {
+                        files_to_remove.push(path);
+                    }
+                }
+            }
+
+            if !affected.is_empty() {
+                tx.execute(
+                    "
+                    DELETE FROM messages_fts_cjk
+                    WHERE message_id IN (
+                        SELECT id FROM messages
+                        WHERE folder_role = 'trash' AND (?1 IS NULL OR account_id = ?1)
+                    )
+                    ",
+                    params![account_filter],
+                )?;
+                tx.execute(
+                    "
+                    DELETE FROM attachments
+                    WHERE message_id IN (
+                        SELECT id FROM messages
+                        WHERE folder_role = 'trash' AND (?1 IS NULL OR account_id = ?1)
+                    )
+                    ",
+                    params![account_filter],
+                )?;
+                tx.execute(
+                    "
+                    DELETE FROM messages
+                    WHERE folder_role = 'trash'
+                      AND (?1 IS NULL OR account_id = ?1)
+                    ",
+                    params![account_filter],
+                )?;
+            }
+
+            tx.commit()?;
+        }
+
+        for path in files_to_remove {
+            let _ = std::fs::remove_file(path);
         }
 
         Ok(affected)

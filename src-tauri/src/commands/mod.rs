@@ -462,6 +462,37 @@ pub async fn messages_bulk_delete(
 }
 
 #[tauri::command]
+pub async fn messages_empty_trash(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> AppResult<usize> {
+    let affected = state.db.empty_trash(account_id.as_deref())?;
+    let count = affected.len();
+    if count > 0 {
+        let mut grouped: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for (acc_id, _role, uid) in affected {
+            if uid > 0 {
+                grouped.entry(acc_id).or_default().push(uid);
+            }
+        }
+        for (acc_id, uids) in grouped {
+            if let Ok(account) = state.db.get_account(&acc_id) {
+                let sync = state.sync_manager.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = sync
+                        .expunge_remote_messages_bulk(&account, "trash", &uids)
+                        .await
+                    {
+                        warn!("清空远端废纸篓失败 ({acc_id}): {err}");
+                    }
+                });
+            }
+        }
+    }
+    Ok(count)
+}
+
+#[tauri::command]
 pub async fn attachment_download(
     state: State<'_, AppState>,
     attachment_id: String,

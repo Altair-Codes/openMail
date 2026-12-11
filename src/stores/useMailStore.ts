@@ -77,6 +77,7 @@ interface MailState {
   toggleMessageFlagged: (id: string) => Promise<void>;
   moveMessage: (id: string, targetFolder: FolderRole) => Promise<void>;
   bulkDeleteMessages: (ids: string[], permanent?: boolean) => Promise<number>;
+  emptyTrash: () => Promise<number>;
   loadMoreMessages: () => Promise<void>;
   runSearch: (keyword: string) => Promise<void>;
   clearSearch: () => void;
@@ -460,6 +461,35 @@ export const useMailStore = create<MailState>((set, get) => ({
       } else {
         get().showToast('没有可删除的邮件');
       }
+      return count;
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+      return 0;
+    } finally {
+      set({ deletingMessages: false });
+    }
+  },
+
+  emptyTrash: async () => {
+    if (get().deletingMessages) return 0;
+    const { settings, selectedAccountId, selectedMessageDetail } = get();
+    set({ deletingMessages: true });
+    try {
+      const count = await mailApi.messagesEmptyTrash(
+        selectedAccountId,
+        settings.demoMode,
+      );
+      if (
+        selectedMessageDetail &&
+        selectedMessageDetail.folderRole === 'trash' &&
+        (!selectedAccountId || selectedMessageDetail.accountId === selectedAccountId)
+      ) {
+        set({ selectedMessageId: null, selectedMessageDetail: null });
+      }
+      await get().refreshData();
+      get().showToast(
+        count > 0 ? `已清空废纸篓（共 ${count} 封邮件）` : '废纸篓已为空',
+      );
       return count;
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err));

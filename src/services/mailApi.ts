@@ -556,6 +556,25 @@ export const mailApi = {
     return invoke<number>('messages_bulk_delete', { input });
   },
 
+  async messagesEmptyTrash(
+    accountId: string | null,
+    demoMode: boolean,
+  ): Promise<number> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const before = sb.messages.length;
+      sb.messages = sb.messages.filter(
+        (m) => !(m.folderRole === 'trash' && (!accountId || m.accountId === accountId)),
+      );
+      const count = before - sb.messages.length;
+      if (count > 0) {
+        sb.recalcUnread();
+      }
+      return count;
+    }
+    return invoke<number>('messages_empty_trash', { accountId });
+  },
+
   async attachmentDownload(
     attachmentId: string,
     demoMode: boolean,

@@ -134,6 +134,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::system_proxy_detect,
             commands::settings_get,
             commands::settings_update,
             commands::settings_set_gmail_oauth_client,

@@ -8,6 +8,7 @@ use crate::db::search::search_messages_fts;
 use crate::db::Database;
 use crate::mail::imap_client::{discover_and_store_folders, open_imap_session};
 use crate::mail::imap_worker::{format_imap_uid_chunks, sync_single_folder, SyncManager};
+use crate::mail::proxy_dial::{normalize_app_password, parse_proxy_spec_to_url};
 use crate::mail::smtp_router::OutboxRouter;
 use crate::models::{BulkDeleteMessagesInput, MarkAllReadInput, SendEmailInput};
 use crate::privacy::img_proxy::fetch_remote_image_stripped;
@@ -1746,4 +1747,39 @@ fn upsert_message_avoids_pk_collision_after_message_moved_to_trash() {
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gmail_app_password_and_proxy_spec_normalization_handles_spaces_and_bare_ports() {
+    assert_eq!(
+        normalize_app_password("gmail", "imap.gmail.com", "  abcd efgh ijkl mnop  "),
+        "abcdefghijklmnop"
+    );
+    assert_eq!(
+        normalize_app_password("custom", "imap.gmail.com", "ab cd ef gh ij kl mn op"),
+        "abcdefghijklmnop"
+    );
+    assert_eq!(
+        normalize_app_password("netease163", "imap.163.com", "  AUTH1234  "),
+        "AUTH1234"
+    );
+
+    assert_eq!(
+        parse_proxy_spec_to_url("127.0.0.1:7897").as_deref(),
+        Some("http://127.0.0.1:7897")
+    );
+    assert_eq!(
+        parse_proxy_spec_to_url("socks5://127.0.0.1:7897").as_deref(),
+        Some("socks5://127.0.0.1:7897")
+    );
+    assert_eq!(
+        parse_proxy_spec_to_url("http=127.0.0.1:7897;https=127.0.0.1:7897;socks=127.0.0.1:7898")
+            .as_deref(),
+        Some("socks5://127.0.0.1:7898")
+    );
+    assert_eq!(
+        parse_proxy_spec_to_url("http=127.0.0.1:7897;https=127.0.0.1:7897").as_deref(),
+        Some("http://127.0.0.1:7897")
+    );
+    assert_eq!(parse_proxy_spec_to_url("   "), None);
 }

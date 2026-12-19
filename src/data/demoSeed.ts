@@ -13,11 +13,11 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     imapHost: 'imap.gmail.com',
     imapPort: 993,
     smtpHost: 'smtp.gmail.com',
-    smtpPort: 587,
+    smtpPort: 465,
     authType: 'oauth2',
     autoAppendSent: false,
     recommendProxy: true,
-    note: '使用本地回环 OAuth 2.0 + PKCE + XOAUTH2，国内网络建议配置 SOCKS5/HTTP 独立代理。',
+    note: '支持 OAuth 2.0 或 Google 16 位应用专用密码（自动去除粘贴空格）；默认自动识别系统代理，也可指定 SOCKS5/HTTP 独立代理。',
   },
   {
     provider: 'icloud',

@@ -2,7 +2,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check } from '@tauri-apps/plugin-updater';
-import { isTauriEnvironment } from './mailApi';
+import { isTauriEnvironment, mailApi } from './mailApi';
 
 export interface UpdateInfo {
   version: string;
@@ -22,7 +22,14 @@ export interface PendingAppUpdate extends UpdateInfo {
   close: () => Promise<void>;
 }
 
-export const FALLBACK_APP_VERSION = '0.1.2';
+export const FALLBACK_APP_VERSION = '0.1.3';
+
+function normalizeUpdaterProxyUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('://')) return trimmed;
+  return `http://${trimmed}`;
+}
 
 export async function getCurrentAppVersion(): Promise<string> {
   if (!isTauriEnvironment()) return FALLBACK_APP_VERSION;
@@ -39,10 +46,19 @@ export async function checkForAppUpdate(opts?: {
 }): Promise<PendingAppUpdate | null> {
   if (!isTauriEnvironment()) return null;
 
-  const cleanProxy = opts?.proxy?.trim() || undefined;
+  const rawProxy = opts?.proxy?.trim() ?? '';
+  const lowProxy = rawProxy.toLowerCase();
+  let resolvedProxy: string | undefined;
+  if (!rawProxy || lowProxy === 'system' || lowProxy === 'auto') {
+    const sysProxy = await mailApi.systemProxyDetect();
+    resolvedProxy = sysProxy ? normalizeUpdaterProxyUrl(sysProxy) : undefined;
+  } else {
+    resolvedProxy = normalizeUpdaterProxyUrl(rawProxy);
+  }
+
   const update = await check({
     timeout: opts?.timeoutMs ?? 20000,
-    ...(cleanProxy ? { proxy: cleanProxy } : {}),
+    ...(resolvedProxy ? { proxy: resolvedProxy } : {}),
   });
 
   if (!update) return null;

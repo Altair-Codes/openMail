@@ -363,7 +363,7 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     // Switch to Gmail -> proxy should stay empty, and switching to App Password mode should be clean
     fireEvent.click(screen.getByRole('button', { name: 'Gmail' }));
     const oauthProxyInput = screen.getByPlaceholderText(
-      '留空直连，或填写 socks5://127.0.0.1:7890 / http://127.0.0.1:7890',
+      '留空自动（Gmail 优先系统代理），或 127.0.0.1:端口',
     ) as HTMLInputElement;
     expect(oauthProxyInput.value).toBe('');
 

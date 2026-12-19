@@ -90,6 +90,18 @@ export function SettingsModal({
 
   const [gmailClientId, setGmailClientId] = useState('');
   const [gmailClientSecret, setGmailClientSecret] = useState('');
+  const [detectedSystemProxy, setDetectedSystemProxy] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void mailApi.systemProxyDetect().then((res) => {
+      if (active) setDetectedSystemProxy(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   // Track which (open, accountId) was already loaded so background heartbeat refreshes don't wipe user drafts
   const loadedFormKeyRef = useRef<string | null>(null);
@@ -452,14 +464,29 @@ export function SettingsModal({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-zinc-500 mb-1">
-                    更新下载代理（可选，国内直连 GitHub 超时可填如 socks5://127.0.0.1:7890）
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-[11px] text-zinc-500">
+                      更新下载代理（留空自动跟随系统代理；也支持直接填 127.0.0.1:端口）
+                    </label>
+                    {detectedSystemProxy && (
+                      <button
+                        type="button"
+                        onClick={() => setUpdateProxyUrl(detectedSystemProxy)}
+                        className="text-[11px] text-[#007aff] hover:underline shrink-0 cursor-pointer"
+                      >
+                        填入系统代理 ({detectedSystemProxy})
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
                     value={updateProxyUrl}
                     onChange={(e) => setUpdateProxyUrl(e.target.value)}
-                    placeholder="留空跟随系统网络；如 socks5://127.0.0.1:7890 或 http://127.0.0.1:7890"
+                    placeholder={
+                      detectedSystemProxy
+                        ? `留空自动使用系统代理 (${detectedSystemProxy})`
+                        : '留空跟随系统网络；如 socks5://127.0.0.1:7897 或 127.0.0.1:7897'
+                    }
                     className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
                   />
                 </div>
@@ -815,26 +842,44 @@ export function SettingsModal({
                       {/* Proxy & Color */}
                       <div className="grid grid-cols-2 gap-3">
                         <div>
-                          <div className="flex items-center justify-between gap-2 mb-1">
+                          <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
                             <label className="flex items-center gap-1 text-zinc-500">
                               <Globe className="w-3.5 h-3.5" />
                               <span>独立代理</span>
                             </label>
-                            {proxyInput && (
+                            <div className="flex items-center gap-2 text-[11px]">
                               <button
                                 type="button"
-                                onClick={() => setProxyInput('')}
-                                className="text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                                onClick={() => setProxyInput('system')}
+                                className="text-[#007aff] hover:underline cursor-pointer"
                               >
-                                清空直连
+                                跟随系统
                               </button>
-                            )}
+                              {detectedSystemProxy && (
+                                <button
+                                  type="button"
+                                  onClick={() => setProxyInput(detectedSystemProxy)}
+                                  className="text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                                >
+                                  填入 {detectedSystemProxy}
+                                </button>
+                              )}
+                              {proxyInput && (
+                                <button
+                                  type="button"
+                                  onClick={() => setProxyInput('')}
+                                  className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:underline cursor-pointer"
+                                >
+                                  清空
+                                </button>
+                              )}
+                            </div>
                           </div>
                           <input
                             type="text"
                             value={proxyInput}
                             onChange={(e) => setProxyInput(e.target.value)}
-                            placeholder="留空直连；如 socks5://127.0.0.1:7890"
+                            placeholder="留空自动（Gmail 优先系统代理），或 127.0.0.1:端口"
                             className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
                           />
                         </div>

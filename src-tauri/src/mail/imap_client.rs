@@ -14,7 +14,9 @@ use crate::error::{AppError, AppResult};
 use crate::mail::classifier::classify_message;
 use crate::mail::diagnostics::diagnose_health_error;
 use crate::mail::presets::map_imap_folder_role;
-use crate::mail::proxy_dial::{connect_tcp_with_proxy, connect_tls_with_proxy, MailStream};
+use crate::mail::proxy_dial::{
+    connect_tcp_with_proxy, connect_tls_with_proxy, normalize_app_password, MailStream,
+};
 use crate::models::{AccountSummary, EmailParticipant, HealthReport};
 use crate::security::file_crypto::FileCrypto;
 use crate::security::vault::VaultStore;
@@ -87,15 +89,19 @@ pub async fn open_imap_session(
             .map_err(|(e, _)| classify_xoauth2_error(&e.to_string()))?
     } else {
         let secret = vault.load_account_secret(&account.id)?;
-        let password = secret
+        let raw_password = secret
             .password
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::NotFound("账号授权码缺失".to_string()))?;
-        tokio::time::timeout(IMAP_HANDSHAKE_TIMEOUT, client.login(&account.email, password))
-            .await
-            .map_err(|_| AppError::Network("IMAP 登录超时".to_string()))?
-            .map_err(|(e, _)| classify_imap_login_error(&e.to_string()))?
+        let password = normalize_app_password(&account.provider, &account.imap_host, raw_password);
+        tokio::time::timeout(
+            IMAP_HANDSHAKE_TIMEOUT,
+            client.login(&account.email, &password),
+        )
+        .await
+        .map_err(|_| AppError::Network("IMAP 登录超时".to_string()))?
+        .map_err(|(e, _)| classify_imap_login_error(&e.to_string()))?
     };
 
     let mut imap_id_sent = false;

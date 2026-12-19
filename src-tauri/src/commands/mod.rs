@@ -12,6 +12,9 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::mail::imap_client::test_account_health;
 use crate::mail::imap_worker::SyncManager;
+use crate::mail::proxy_dial::{
+    detect_system_proxy, normalize_app_password, parse_proxy_spec_to_url,
+};
 use crate::mail::smtp_router::OutboxRouter;
 use crate::models::{
     AccountSummary, AppPasswordAccountInput, AppSettings, BulkDeleteMessagesInput, FolderSummary,
@@ -29,6 +32,11 @@ pub struct AppState {
     pub sync_manager: SyncManager,
     pub outbox_router: OutboxRouter,
     pub bodies_dir: PathBuf,
+}
+
+#[tauri::command]
+pub async fn system_proxy_detect() -> AppResult<Option<String>> {
+    Ok(detect_system_proxy())
 }
 
 #[tauri::command]
@@ -96,28 +104,26 @@ fn normalize_and_validate_proxy_url(raw: Option<&str>) -> AppResult<Option<Strin
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let parsed = url::Url::parse(trimmed)
+    let low = trimmed.to_ascii_lowercase();
+    if low == "system" || low == "auto" {
+        return Ok(Some("system".to_string()));
+    }
+    let normalized = parse_proxy_spec_to_url(trimmed).unwrap_or_else(|| trimmed.to_string());
+    let parsed = url::Url::parse(&normalized)
         .map_err(|e| AppError::InvalidInput(format!("独立代理 URL 无效: {e}")))?;
     if !matches!(parsed.scheme(), "socks5" | "socks5h" | "http" | "https") {
         return Err(AppError::InvalidInput(format!(
-            "不支持的代理协议 '{}://'，仅支持 socks5:// 或 http://",
+            "不支持的代理协议 '{}://'，仅支持 socks5://、http:// 或 system",
             parsed.scheme()
         )));
     }
     if parsed.host_str().is_none() || parsed.port_or_known_default().is_none() {
         return Err(AppError::InvalidInput(
-            "独立代理缺少有效的主机或端口号（如 socks5://127.0.0.1:7890）".to_string(),
+            "独立代理缺少有效的主机或端口号（如 system、socks5://127.0.0.1:7897 或 127.0.0.1:7897）".to_string(),
         ));
     }
+    // Preserve raw bare `host:port` so proxy_dial can fall back from HTTP CONNECT to SOCKS5.
     Ok(Some(trimmed.to_string()))
-}
-
-fn sanitize_app_password(provider: &str, raw: &str) -> String {
-    if provider == "gmail" {
-        raw.chars().filter(|c| !c.is_whitespace()).collect()
-    } else {
-        raw.trim().to_string()
-    }
 }
 
 #[tauri::command]
@@ -125,7 +131,8 @@ pub async fn account_add_app_password(
     state: State<'_, AppState>,
     payload: AppPasswordAccountInput,
 ) -> AppResult<AccountSummary> {
-    let clean_password = sanitize_app_password(&payload.provider, &payload.password);
+    let clean_password =
+        normalize_app_password(&payload.provider, &payload.imap_host, &payload.password);
     if payload.email.trim().is_empty() || clean_password.is_empty() {
         return Err(AppError::InvalidInput("邮箱与授权码不能为空".to_string()));
     }
@@ -210,7 +217,7 @@ pub async fn account_start_gmail_oauth(
         imap_host: "imap.gmail.com".to_string(),
         imap_port: 993,
         smtp_host: "smtp.gmail.com".to_string(),
-        smtp_port: 587,
+        smtp_port: 465,
         proxy_url: clean_proxy,
         auto_append_sent: false,
         signature: "Sent from openMail".to_string(),
@@ -252,7 +259,7 @@ pub async fn account_update(
 
     let mut next_auth_type: Option<&str> = None;
     if let Some(raw_pwd) = payload.password.as_deref() {
-        let clean_pwd = sanitize_app_password(&payload.provider, raw_pwd);
+        let clean_pwd = normalize_app_password(&payload.provider, &payload.imap_host, raw_pwd);
         if !clean_pwd.is_empty() {
             state.vault.save_account_secret(
                 &payload.account_id,

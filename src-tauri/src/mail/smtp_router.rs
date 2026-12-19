@@ -14,7 +14,9 @@ use crate::db::repo::PendingOutboxRow;
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::mail::imap_client::open_imap_session;
-use crate::mail::proxy_dial::{connect_tcp_with_proxy, connect_tls_with_proxy};
+use crate::mail::proxy_dial::{
+    connect_tcp_with_proxy, connect_tls_with_proxy, normalize_app_password, shared_tls_config,
+};
 use crate::models::{AccountSummary, OutboxDeliveryEventPayload};
 use crate::security::vault::VaultStore;
 
@@ -199,6 +201,9 @@ async fn connect_and_auth_smtp(
     account: &AccountSummary,
     vault: &Arc<dyn VaultStore>,
 ) -> AppResult<AsyncSmtpConnection> {
+    // Ensure rustls default CryptoProvider is installed before any STARTTLS upgrade.
+    let _ = shared_tls_config();
+
     let hello = ClientId::Domain("openmail.local".to_string());
     let is_loopback_plain = (account.smtp_host == "127.0.0.1" || account.smtp_host == "localhost")
         && account.smtp_port != 465
@@ -225,24 +230,45 @@ async fn connect_and_auth_smtp(
             .await
             .map_err(|e| AppError::MailProtocol(format!("SMTP SSL 握手失败: {e}")))?
     } else {
-        let tcp = connect_tcp_with_proxy(
-            &account.smtp_host,
-            account.smtp_port,
-            account.proxy_url.as_deref(),
-        )
-        .await?;
-        let mut c = AsyncSmtpConnection::connect_with_transport(
-            Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)),
-            &hello,
-        )
-        .await
-        .map_err(|e| AppError::MailProtocol(format!("SMTP EHLO 失败: {e}")))?;
-        let tls_params = TlsParameters::new_rustls(account.smtp_host.clone())
-            .map_err(|e| AppError::Network(format!("构建 STARTTLS 参数失败: {e}")))?;
-        c.starttls(tls_params, &hello)
+        let starttls_attempt: AppResult<AsyncSmtpConnection> = async {
+            let tcp = connect_tcp_with_proxy(
+                &account.smtp_host,
+                account.smtp_port,
+                account.proxy_url.as_deref(),
+            )
+            .await?;
+            let mut c = AsyncSmtpConnection::connect_with_transport(
+                Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)),
+                &hello,
+            )
             .await
-            .map_err(|e| AppError::MailProtocol(format!("SMTP STARTTLS 升级失败: {e}")))?;
-        c
+            .map_err(|e| AppError::MailProtocol(format!("SMTP EHLO 失败: {e}")))?;
+            let tls_params = TlsParameters::new_rustls(account.smtp_host.clone())
+                .map_err(|e| AppError::Network(format!("构建 STARTTLS 参数失败: {e}")))?;
+            c.starttls(tls_params, &hello)
+                .await
+                .map_err(|e| AppError::MailProtocol(format!("SMTP STARTTLS 升级失败: {e}")))?;
+            Ok(c)
+        }
+        .await;
+
+        match starttls_attempt {
+            Ok(c) => c,
+            Err(first_err) if account.smtp_host.eq_ignore_ascii_case("smtp.gmail.com") => {
+                // Fallback to Gmail implicit SSL/TLS port 465 if STARTTLS on 587 fails over a proxy
+                let tls_stream = connect_tls_with_proxy(
+                    &account.smtp_host,
+                    465,
+                    account.proxy_url.as_deref(),
+                )
+                .await
+                .map_err(|_| first_err)?;
+                AsyncSmtpConnection::connect_with_transport(Box::new(tls_stream), &hello)
+                    .await
+                    .map_err(|e| AppError::MailProtocol(format!("SMTP SSL (465) 握手失败: {e}")))?
+            }
+            Err(err) => return Err(err),
+        }
     };
 
     if account.auth_type == "oauth2" {
@@ -254,11 +280,12 @@ async fn connect_and_auth_smtp(
             .map_err(|e| AppError::MailProtocol(format!("SMTP XOAUTH2 认证失败: {e}")))?;
     } else {
         let secret = vault.load_account_secret(&account.id)?;
-        let password = secret
+        let raw_password = secret
             .password
             .clone()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::NotFound("SMTP 授权码缺失".to_string()))?;
+        let password = normalize_app_password(&account.provider, &account.smtp_host, &raw_password);
         let creds = Credentials::new(account.email.clone(), password);
         conn.auth(&[Mechanism::Plain, Mechanism::Login], &creds)
             .await

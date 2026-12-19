@@ -166,6 +166,15 @@ function toSummary(detail: MessageDetail): MessageSummary {
 }
 
 export const mailApi = {
+  async systemProxyDetect(): Promise<string | null> {
+    if (!isTauriEnvironment()) return null;
+    try {
+      return await invoke<string | null>('system_proxy_detect');
+    } catch {
+      return null;
+    }
+  },
+
   async getSettings(): Promise<AppSettings> {
     const local = loadLocalSettings();
     if (!isTauriEnvironment()) return local;

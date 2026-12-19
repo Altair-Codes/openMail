@@ -57,6 +57,18 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
   const [savingOAuthClient, setSavingOAuthClient] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [detectedSystemProxy, setDetectedSystemProxy] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void mailApi.systemProxyDetect().then((res) => {
+      if (active) setDetectedSystemProxy(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   const resetFormForProvider = useCallback((targetProvider: MailProvider) => {
     const preset =
@@ -382,25 +394,34 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
               </div>
 
               <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
                   <label className="text-zinc-500">
-                    独立代理 URL（可选，TUN 模式或系统直连可留空）
+                    独立代理 URL（留空自动识别系统代理，也可指定 system / socks5:// / http://）
                   </label>
                   <div className="flex items-center gap-2 text-[11px]">
                     <button
                       type="button"
-                      onClick={() => setProxyUrl('socks5://127.0.0.1:7890')}
+                      onClick={() => setProxyUrl('system')}
                       className="text-[#007aff] hover:underline cursor-pointer"
                     >
-                      填入 socks5://127.0.0.1:7890
+                      跟随系统
                     </button>
+                    {detectedSystemProxy && (
+                      <button
+                        type="button"
+                        onClick={() => setProxyUrl(detectedSystemProxy)}
+                        className="text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                      >
+                        填入 {detectedSystemProxy}
+                      </button>
+                    )}
                     {proxyUrl && (
                       <button
                         type="button"
                         onClick={() => setProxyUrl('')}
                         className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
                       >
-                        清空直连
+                        清空
                       </button>
                     )}
                   </div>
@@ -410,7 +431,7 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
                   autoComplete="off"
                   value={proxyUrl}
                   onChange={(e) => setProxyUrl(e.target.value)}
-                  placeholder="留空直连，或填写 socks5://127.0.0.1:7890 / http://127.0.0.1:7890"
+                  placeholder="留空自动（Gmail 优先系统代理），或 127.0.0.1:端口"
                   className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
                 />
               </div>
@@ -546,16 +567,25 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <div className="flex items-center justify-between gap-2 mb-1">
+                  <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
                     <label className="text-zinc-500">独立代理（可选）</label>
                     <div className="flex items-center gap-1.5 text-[11px]">
                       <button
                         type="button"
-                        onClick={() => setProxyUrl('socks5://127.0.0.1:7890')}
+                        onClick={() => setProxyUrl('system')}
                         className="text-[#007aff] hover:underline cursor-pointer"
                       >
-                        7890
+                        跟随系统
                       </button>
+                      {detectedSystemProxy && (
+                        <button
+                          type="button"
+                          onClick={() => setProxyUrl(detectedSystemProxy)}
+                          className="text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                        >
+                          填入 {detectedSystemProxy}
+                        </button>
+                      )}
                       {proxyUrl && (
                         <button
                           type="button"
@@ -572,7 +602,7 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
                     autoComplete="off"
                     value={proxyUrl}
                     onChange={(e) => setProxyUrl(e.target.value)}
-                    placeholder="留空直连，或 socks5://127.0.0.1:7890"
+                    placeholder="留空自动（Gmail 优先系统代理），或 127.0.0.1:端口"
                     className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
                   />
                 </div>

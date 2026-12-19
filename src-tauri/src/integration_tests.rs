@@ -1783,3 +1783,38 @@ fn gmail_app_password_and_proxy_spec_normalization_handles_spaces_and_bare_ports
     );
     assert_eq!(parse_proxy_spec_to_url("   "), None);
 }
+
+#[test]
+fn upsert_folder_replaces_default_placeholder_and_deduplicates_list_folders() {
+    let dir = temp_test_dir("folder-dedup");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+
+    db.ensure_default_folders("acc-163-dup").unwrap();
+    db.upsert_folder("acc-163-dup", "已发送", "sent", Some(1)).unwrap();
+    db.upsert_folder("acc-163-dup", "草稿箱", "drafts", Some(1)).unwrap();
+    db.upsert_folder("acc-163-dup", "已删除", "trash", Some(1)).unwrap();
+
+    let folders = db.list_folders(Some("acc-163-dup")).unwrap();
+    assert_eq!(folders.len(), 6);
+    assert_eq!(folders.iter().filter(|f| f.role == "sent").count(), 1);
+    assert_eq!(folders.iter().filter(|f| f.role == "drafts").count(), 1);
+    assert_eq!(folders.iter().filter(|f| f.role == "trash").count(), 1);
+    assert_eq!(
+        db.get_folder_remote_name("acc-163-dup", "sent").unwrap().as_deref(),
+        Some("已发送")
+    );
+    assert_eq!(
+        db.get_folder_remote_name("acc-163-dup", "drafts").unwrap().as_deref(),
+        Some("草稿箱")
+    );
+    assert_eq!(
+        db.get_folder_remote_name("acc-163-dup", "trash").unwrap().as_deref(),
+        Some("已删除")
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

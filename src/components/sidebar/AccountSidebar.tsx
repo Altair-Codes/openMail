@@ -44,6 +44,16 @@ const ROLE_ICON: Record<FolderRole, typeof Inbox> = {
   custom: Inbox,
 };
 
+const FOLDER_ROLE_ORDER: Record<FolderRole, number> = {
+  inbox: 0,
+  sent: 1,
+  drafts: 2,
+  archive: 3,
+  junk: 4,
+  trash: 5,
+  custom: 6,
+};
+
 function SyncDot({
   status,
   detail,
@@ -384,7 +394,32 @@ export function AccountSidebar({
                   selectedAccountId === acc.id &&
                   selectedFolderRole === 'inbox' &&
                   !flaggedOnly;
-                const accountFolders = folders.filter((f) => f.accountId === acc.id);
+                const rawAccountFolders = folders.filter((f) => f.accountId === acc.id);
+                const folderByRole = new Map<string, (typeof rawAccountFolders)[number]>();
+                const customFolders: typeof rawAccountFolders = [];
+                for (const folder of rawAccountFolders) {
+                  if (folder.role === 'custom') {
+                    customFolders.push(folder);
+                    continue;
+                  }
+                  const placeholderId = `${acc.id}:${folder.role}`;
+                  const existing = folderByRole.get(folder.role);
+                  if (!existing) {
+                    folderByRole.set(folder.role, folder);
+                    continue;
+                  }
+                  const existingIsPlaceholder = existing.id === placeholderId;
+                  const currentIsPlaceholder = folder.id === placeholderId;
+                  const mergedUnread = Math.max(existing.unreadCount, folder.unreadCount);
+                  if (existingIsPlaceholder && !currentIsPlaceholder) {
+                    folderByRole.set(folder.role, { ...folder, unreadCount: mergedUnread });
+                  } else {
+                    folderByRole.set(folder.role, { ...existing, unreadCount: mergedUnread });
+                  }
+                }
+                const accountFolders = [...folderByRole.values(), ...customFolders].sort(
+                  (a, b) => (FOLDER_ROLE_ORDER[a.role] ?? 99) - (FOLDER_ROLE_ORDER[b.role] ?? 99),
+                );
                 const hasProblem =
                   acc.syncStatus === 'offline' || acc.syncStatus === 'auth_error';
                 const diagnosis = hasProblem ? parseAccountDiagnosis(acc) : null;
@@ -438,7 +473,8 @@ export function AccountSidebar({
                           data-no-drag="true"
                           onClick={() => toggleExpand(acc.id)}
                           className="p-0.5 rounded hover:bg-black/8 dark:hover:bg-white/10 text-zinc-400 cursor-pointer shrink-0"
-                          aria-label="展开文件夹"
+                          aria-expanded={isExpanded}
+                          aria-label={isExpanded ? '收起文件夹' : '展开文件夹'}
                         >
                           {isExpanded ? (
                             <ChevronDown className="w-3.5 h-3.5" />
@@ -449,9 +485,14 @@ export function AccountSidebar({
 
                         <button
                           type="button"
+                          aria-expanded={isExpanded}
                           onClick={() => {
                             if (shouldSuppressClick()) return;
-                            void selectScope(acc.id, 'inbox');
+                            const nextExpanded = !isExpanded;
+                            toggleExpand(acc.id);
+                            if (nextExpanded) {
+                              void selectScope(acc.id, 'inbox');
+                            }
                           }}
                           className="flex-1 min-w-0 flex items-center justify-between text-left cursor-pointer"
                         >

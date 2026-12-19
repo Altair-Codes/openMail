@@ -404,6 +404,13 @@ impl Database {
             ",
             params![id, account_id, remote_name, role, uid_validity],
         )?;
+        if role != "custom" {
+            let placeholder_id = format!("{account_id}:{role}");
+            conn.execute(
+                "DELETE FROM folders WHERE id = ?1 AND remote_name != ?2",
+                params![placeholder_id, remote_name],
+            )?;
+        }
         Ok(())
     }
 
@@ -429,7 +436,12 @@ impl Database {
         let conn = self.lock()?;
         let name: Option<String> = conn
             .query_row(
-                "SELECT remote_name FROM folders WHERE account_id = ?1 AND role = ?2 LIMIT 1",
+                "
+                SELECT remote_name FROM folders
+                WHERE account_id = ?1 AND role = ?2
+                ORDER BY CASE WHEN id = (?1 || ':' || ?2) THEN 1 ELSE 0 END ASC, rowid DESC
+                LIMIT 1
+                ",
                 params![account_id, role],
                 |r| r.get(0),
             )
@@ -477,6 +489,17 @@ impl Database {
             }
             .to_string()
         };
+        let role_order = |role: &str| -> i32 {
+            match role {
+                "inbox" => 0,
+                "sent" => 1,
+                "drafts" => 2,
+                "archive" => 3,
+                "junk" => 4,
+                "trash" => 5,
+                _ => 6,
+            }
+        };
 
         let mut stmt = conn.prepare(
             "
@@ -499,9 +522,47 @@ impl Database {
                 unread_count: r.get(4)?,
             })
         })?;
-        let mut out = Vec::new();
+        let mut raw = Vec::new();
         for item in rows {
-            out.push(item?);
+            raw.push(item?);
+        }
+
+        // Preserve account appearance order, deduplicate standard roles per account
+        // (preferring real remote-discovered rows over default placeholders), and sort roles canonically.
+        let mut account_order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, Vec<FolderSummary>> = HashMap::new();
+        for folder in raw {
+            let entry = grouped.entry(folder.account_id.clone()).or_insert_with(|| {
+                account_order.push(folder.account_id.clone());
+                Vec::new()
+            });
+            if folder.role == "custom" {
+                entry.push(folder);
+                continue;
+            }
+            let placeholder_id = format!("{}:{}", folder.account_id, folder.role);
+            if let Some(existing) = entry.iter_mut().find(|f| f.role == folder.role) {
+                let existing_is_placeholder = existing.id == placeholder_id;
+                let current_is_placeholder = folder.id == placeholder_id;
+                let merged_unread = existing.unread_count.max(folder.unread_count);
+                if existing_is_placeholder && !current_is_placeholder {
+                    let mut next = folder;
+                    next.unread_count = merged_unread;
+                    *existing = next;
+                } else {
+                    existing.unread_count = merged_unread;
+                }
+            } else {
+                entry.push(folder);
+            }
+        }
+
+        let mut out = Vec::new();
+        for acc_id in account_order {
+            if let Some(mut list) = grouped.remove(&acc_id) {
+                list.sort_by_key(|f| role_order(&f.role));
+                out.extend(list);
+            }
         }
         Ok(out)
     }

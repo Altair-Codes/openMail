@@ -569,4 +569,102 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       expect(useMailStore.getState().toast).toMatch(/已清空废纸篓（共 \d+ 封邮件）/);
     });
   });
+
+  it('toggles account folders open and closed on single click and deduplicates folders in AccountSidebar', () => {
+    useMailStore.setState({
+      selectedAccountId: null,
+      selectedFolderRole: 'inbox',
+      flaggedOnly: false,
+      accounts: [
+        {
+          id: 'acc-1',
+          displayName: '13041646592@163.com',
+          email: '13041646592@163.com',
+          provider: 'netease163',
+          authType: 'app_password',
+          imapHost: 'imap.163.com',
+          imapPort: 993,
+          smtpHost: 'smtp.163.com',
+          smtpPort: 465,
+          proxyUrl: null,
+          autoAppendSent: true,
+          signature: 'Sent from openMail',
+          colorHex: '#e11d48',
+          syncStatus: 'online',
+          lastSyncAt: 1700000000,
+          statusDetail: 'IMAP NOOP 保活中',
+          unreadCount: 0,
+        },
+      ],
+      folders: [
+        {
+          id: 'acc-1:inbox',
+          accountId: 'acc-1',
+          remoteName: 'INBOX',
+          displayName: '收件箱',
+          role: 'inbox',
+          unreadCount: 0,
+        },
+        {
+          id: 'acc-1:sent',
+          accountId: 'acc-1',
+          remoteName: 'Sent',
+          displayName: '已发送',
+          role: 'sent',
+          unreadCount: 0,
+        },
+        {
+          id: 'acc-1:sent:已发送',
+          accountId: 'acc-1',
+          remoteName: '已发送',
+          displayName: '已发送',
+          role: 'sent',
+          unreadCount: 0,
+        },
+        {
+          id: 'acc-1:drafts',
+          accountId: 'acc-1',
+          remoteName: 'Drafts',
+          displayName: '草稿箱',
+          role: 'drafts',
+          unreadCount: 0,
+        },
+        {
+          id: 'acc-1:drafts:草稿箱',
+          accountId: 'acc-1',
+          remoteName: '草稿箱',
+          displayName: '草稿箱',
+          role: 'drafts',
+          unreadCount: 0,
+        },
+      ],
+    });
+
+    render(
+      <AccountSidebar
+        width={260}
+        onOpenAddAccount={() => {}}
+        onSelectAccountSettings={() => {}}
+      />,
+    );
+
+    // Initially collapsed
+    expect(screen.queryByRole('button', { name: '已发送' })).not.toBeInTheDocument();
+
+    // First single click expands and deduplicates standard folder roles
+    const accountBtn = screen.getByRole('button', {
+      name: /^13041646592@163\.com/,
+    });
+    expect(accountBtn).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(accountBtn);
+
+    expect(accountBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getAllByRole('button', { name: '已发送' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: '收件箱' })).toHaveLength(1);
+
+    // Second single click collapses again
+    fireEvent.click(accountBtn);
+    expect(accountBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: '已发送' })).not.toBeInTheDocument();
+  });
 });

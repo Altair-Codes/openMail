@@ -454,7 +454,7 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     }));
     expect(displayNameInput.value).toBe('Edited Work Account');
 
-    fireEvent.click(screen.getByRole('button', { name: '保存并重连' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
     await waitFor(() => {
       expect(
         useMailStore.getState().accounts.find((a) => a.id === target.id)?.displayName,
@@ -666,5 +666,39 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     fireEvent.click(accountBtn);
     expect(accountBtn).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByRole('button', { name: '已发送' })).not.toBeInTheDocument();
+  });
+
+  it('updates account color immediately without reconnect and switches save label only on connection edits', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    const target = useMailStore.getState().accounts[0];
+    render(<SettingsModal open initialAccount={target} onClose={() => {}} />);
+
+    // Preset swatch updates store color immediately without resetting status
+    fireEvent.click(screen.getByRole('button', { name: '选择颜色 #10b981' }));
+    await waitFor(() => {
+      const updated = useMailStore.getState().accounts.find((a) => a.id === target.id);
+      expect(updated?.colorHex).toBe('#10b981');
+      expect(updated?.syncStatus).toBe('online');
+    });
+
+    // Custom color picker wheel also updates and commits custom hex
+    const wheelInput = screen.getByLabelText('自定义颜色盘') as HTMLInputElement;
+    fireEvent.change(wheelInput, { target: { value: '#12ab34' } });
+    fireEvent.blur(wheelInput);
+    await waitFor(() => {
+      const updated = useMailStore.getState().accounts.find((a) => a.id === target.id);
+      expect(updated?.colorHex).toBe('#12ab34');
+      expect(updated?.syncStatus).toBe('online');
+    });
+
+    // Initially no connection changes -> label is 保存设置; changing proxy flips to 保存并重连
+    expect(screen.getByRole('button', { name: '保存设置' })).toBeInTheDocument();
+    const proxyInput = screen.getByPlaceholderText(
+      '留空自动（Gmail 优先系统代理），或 127.0.0.1:端口',
+    );
+    fireEvent.change(proxyInput, { target: { value: 'http://127.0.0.1:7897' } });
+    expect(screen.getByRole('button', { name: '保存并重连' })).toBeInTheDocument();
   });
 });

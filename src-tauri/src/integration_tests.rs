@@ -1818,3 +1818,74 @@ fn upsert_folder_replaces_default_placeholder_and_deduplicates_list_folders() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn account_appearance_update_and_color_update_preserve_online_status() {
+    let dir = temp_test_dir("color-no-reconnect");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+
+    db.insert_or_update_account(&NewAccountRecord {
+        id: "acc-ui-1".to_string(),
+        display_name: "163 Main".to_string(),
+        email: "main@163.com".to_string(),
+        provider: "netease163".to_string(),
+        auth_type: "app_password".to_string(),
+        credential_key: "openmail:acc-ui-1".to_string(),
+        imap_host: "imap.163.com".to_string(),
+        imap_port: 993,
+        smtp_host: "smtp.163.com".to_string(),
+        smtp_port: 465,
+        proxy_url: None,
+        auto_append_sent: true,
+        signature: "Old Sig".to_string(),
+        color_hex: "#007aff".to_string(),
+    })
+    .unwrap();
+    db.update_account_sync_status("acc-ui-1", "online", Some("IMAP NOOP 已保活 · 直连"), Some(1700000000))
+        .unwrap();
+
+    db.update_account_color("acc-ui-1", "#12ab34").unwrap();
+    let after_color = db.get_account("acc-ui-1").unwrap();
+    assert_eq!(after_color.color_hex, "#12ab34");
+    assert_eq!(after_color.sync_status, "online");
+    assert_eq!(
+        after_color.status_detail.as_deref(),
+        Some("IMAP NOOP 已保活 · 直连")
+    );
+
+    db.update_account_with_reconnect(
+        &crate::models::UpdateAccountInput {
+            account_id: "acc-ui-1".to_string(),
+            display_name: "163 Renamed".to_string(),
+            email: "main@163.com".to_string(),
+            provider: "netease163".to_string(),
+            imap_host: "imap.163.com".to_string(),
+            imap_port: 993,
+            smtp_host: "smtp.163.com".to_string(),
+            smtp_port: 465,
+            proxy_url: None,
+            auto_append_sent: true,
+            signature: "New Sig".to_string(),
+            color_hex: "#ff5588".to_string(),
+            password: None,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    let after_appearance = db.get_account("acc-ui-1").unwrap();
+    assert_eq!(after_appearance.display_name, "163 Renamed");
+    assert_eq!(after_appearance.signature, "New Sig");
+    assert_eq!(after_appearance.color_hex, "#ff5588");
+    assert_eq!(after_appearance.sync_status, "online");
+    assert_eq!(
+        after_appearance.status_detail.as_deref(),
+        Some("IMAP NOOP 已保活 · 直连")
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

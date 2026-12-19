@@ -22,6 +22,7 @@ import { mailApi } from '../../services/mailApi';
 import { useMailStore } from '../../stores/useMailStore';
 import type { AccountSummary, HealthReport, MailProvider } from '../../types/mail';
 import { openExternalUrl, parseAccountDiagnosis } from '../../utils/accountDiagnostics';
+import { AccountColorPicker } from '../common/AccountColorPicker';
 
 interface SettingsModalProps {
   open: boolean;
@@ -29,8 +30,6 @@ interface SettingsModalProps {
   autoRunTest?: boolean;
   onClose: () => void;
 }
-
-const COLORS = ['#007aff', '#3b82f6', '#e11d48', '#10b981', '#8b5cf6', '#f59e0b'];
 
 export function SettingsModal({
   open,
@@ -187,20 +186,55 @@ export function SettingsModal({
 
   if (!open) return null;
 
-  const isFormDirty = activeAccount
-    ? displayNameInput !== activeAccount.displayName ||
-      emailInput !== activeAccount.email ||
+  const hasConnectionChanges = activeAccount
+    ? emailInput.trim() !== activeAccount.email ||
       providerInput !== activeAccount.provider ||
-      imapHostInput !== activeAccount.imapHost ||
+      imapHostInput.trim() !== activeAccount.imapHost ||
       Number(imapPortInput) !== activeAccount.imapPort ||
-      smtpHostInput !== activeAccount.smtpHost ||
+      smtpHostInput.trim() !== activeAccount.smtpHost ||
       Number(smtpPortInput) !== activeAccount.smtpPort ||
       proxyInput.trim() !== (activeAccount.proxyUrl ?? '') ||
-      autoAppendSentInput !== activeAccount.autoAppendSent ||
-      colorHexInput !== activeAccount.colorHex ||
-      signatureInput !== (activeAccount.signature ?? '') ||
       passwordInput.trim().length > 0
     : false;
+
+  const isFormDirty = activeAccount
+    ? displayNameInput !== activeAccount.displayName ||
+      hasConnectionChanges ||
+      autoAppendSentInput !== activeAccount.autoAppendSent ||
+      colorHexInput !== activeAccount.colorHex ||
+      signatureInput !== (activeAccount.signature ?? '')
+    : false;
+
+  const handleOpenExternal = async (url: string) => {
+    try {
+      await openExternalUrl(url);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleInstantColorChange = async (nextHex: string) => {
+    if (!activeAccount) return;
+    setColorHexInput(nextHex);
+    useMailStore.setState((s) => ({
+      accounts: s.accounts.map((a) =>
+        a.id === activeAccount.id ? { ...a, colorHex: nextHex } : a,
+      ),
+    }));
+    try {
+      await mailApi.accountUpdateColor(activeAccount.id, nextHex, settings.demoMode);
+      showToast('已更新标识色（无需重连）');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(msg);
+      setColorHexInput(activeAccount.colorHex);
+      useMailStore.setState((s) => ({
+        accounts: s.accounts.map((a) =>
+          a.id === activeAccount.id ? { ...a, colorHex: activeAccount.colorHex } : a,
+        ),
+      }));
+    }
+  };
 
   const persistAccountChanges = async (): Promise<AccountSummary | null> => {
     if (!activeAccount) return null;
@@ -230,11 +264,12 @@ export function SettingsModal({
 
   const handleSaveAccountConfig = async () => {
     if (!activeAccount) return;
+    const shouldReconnect = hasConnectionChanges;
     setAccountErrorMsg(null);
     setSavingAccount(true);
     try {
       await persistAccountChanges();
-      showToast('已保存账号配置并触发重连');
+      showToast(shouldReconnect ? '已保存账号配置并触发重连' : '已保存账号设置（无需重连）');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setAccountErrorMsg(msg);
@@ -762,7 +797,7 @@ export function SettingsModal({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  void openExternalUrl('https://myaccount.google.com/apppasswords')
+                                  void handleOpenExternal('https://myaccount.google.com/apppasswords')
                                 }
                                 className="inline-flex items-center gap-1 text-[11px] text-[#007aff] hover:underline cursor-pointer"
                               >
@@ -840,7 +875,7 @@ export function SettingsModal({
                       </div>
 
                       {/* Proxy & Color */}
-                      <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-3">
                         <div>
                           <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
                             <label className="flex items-center gap-1 text-zinc-500">
@@ -885,22 +920,14 @@ export function SettingsModal({
                         </div>
 
                         <div>
-                          <label className="block text-zinc-500 mb-1">账号标识色</label>
-                          <div className="flex items-center gap-2 h-9">
-                            {COLORS.map((c) => (
-                              <button
-                                key={c}
-                                type="button"
-                                onClick={() => setColorHexInput(c)}
-                                style={{ backgroundColor: c }}
-                                className={`w-5 h-5 rounded-full cursor-pointer transition ${
-                                  colorHexInput === c
-                                    ? 'ring-2 ring-offset-2 ring-[#007aff]'
-                                    : 'opacity-70'
-                                }`}
-                              />
-                            ))}
-                          </div>
+                          <label className="block text-zinc-500 mb-1.5">
+                            账号标识色（点击色块或色盘即时生效，无需重连）
+                          </label>
+                          <AccountColorPicker
+                            value={colorHexInput}
+                            onChange={setColorHexInput}
+                            onCommit={(nextHex) => void handleInstantColorChange(nextHex)}
+                          />
                         </div>
                       </div>
 
@@ -953,7 +980,7 @@ export function SettingsModal({
                           className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] disabled:opacity-50 cursor-pointer"
                         >
                           {savingAccount && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                          <span>保存并重连</span>
+                          <span>{hasConnectionChanges ? '保存并重连' : '保存设置'}</span>
                         </button>
                       </div>
 
@@ -1003,7 +1030,7 @@ export function SettingsModal({
                 <button
                   type="button"
                   onClick={() =>
-                    void openExternalUrl('https://console.cloud.google.com/apis/credentials')
+                    void handleOpenExternal('https://console.cloud.google.com/apis/credentials')
                   }
                   className="inline-flex items-center gap-1 text-[#007aff] hover:underline font-medium cursor-pointer"
                 >

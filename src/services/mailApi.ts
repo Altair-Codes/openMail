@@ -306,6 +306,23 @@ export const mailApi = {
     return invoke<void>('account_update_proxy', { accountId, proxyUrl });
   },
 
+  async accountUpdateColor(
+    accountId: string,
+    colorHex: string,
+    demoMode: boolean,
+  ): Promise<AccountSummary> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const target = sb.accounts.find((a) => a.id === accountId);
+      if (!target) {
+        throw new Error(`未找到账号 ${accountId}`);
+      }
+      target.colorHex = colorHex.trim() || target.colorHex;
+      return structuredClone(target);
+    }
+    return invoke<AccountSummary>('account_update_color', { accountId, colorHex });
+  },
+
   async accountUpdate(
     payload: UpdateAccountInput,
     demoMode: boolean,
@@ -316,24 +333,41 @@ export const mailApi = {
       if (!target) {
         throw new Error(`未找到账号 ${payload.accountId}`);
       }
-      target.displayName = payload.displayName.trim() || payload.email.split('@')[0];
-      target.email = payload.email.trim();
+      const nextEmail = payload.email.trim();
+      const nextImapHost = payload.imapHost.trim();
+      const nextSmtpHost = payload.smtpHost.trim();
+      const nextProxy = payload.proxyUrl?.trim() ? payload.proxyUrl.trim() : null;
+      const passwordChanged = Boolean(payload.password && payload.password.trim().length > 0);
+      const connectionChanged =
+        target.email.toLowerCase() !== nextEmail.toLowerCase() ||
+        target.provider !== payload.provider ||
+        target.imapHost !== nextImapHost ||
+        target.imapPort !== payload.imapPort ||
+        target.smtpHost !== nextSmtpHost ||
+        target.smtpPort !== payload.smtpPort ||
+        target.proxyUrl !== nextProxy ||
+        passwordChanged;
+
+      target.displayName = payload.displayName.trim() || nextEmail.split('@')[0];
+      target.email = nextEmail;
       target.provider = payload.provider;
-      target.imapHost = payload.imapHost.trim();
+      target.imapHost = nextImapHost;
       target.imapPort = payload.imapPort;
-      target.smtpHost = payload.smtpHost.trim();
+      target.smtpHost = nextSmtpHost;
       target.smtpPort = payload.smtpPort;
-      target.proxyUrl = payload.proxyUrl?.trim() ? payload.proxyUrl.trim() : null;
+      target.proxyUrl = nextProxy;
       target.autoAppendSent = payload.autoAppendSent;
       target.signature = payload.signature;
       target.colorHex = payload.colorHex;
-      if (payload.password && payload.password.trim().length > 0) {
+      if (passwordChanged) {
         target.authType = 'app_password';
       }
-      target.syncStatus = 'online';
-      target.statusDetail = target.proxyUrl
-        ? `IMAP IDLE 已保活 · 代理 ${target.proxyUrl}`
-        : 'IMAP IDLE 已保活 · 直连';
+      if (connectionChanged) {
+        target.syncStatus = 'online';
+        target.statusDetail = target.proxyUrl
+          ? `IMAP IDLE 已保活 · 代理 ${target.proxyUrl}`
+          : 'IMAP IDLE 已保活 · 直连';
+      }
       return structuredClone(target);
     }
     return invoke<AccountSummary>('account_update', { payload });

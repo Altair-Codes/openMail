@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { isTauriEnvironment } from '../services/mailApi';
 import type { AccountSummary } from '../types/mail';
@@ -11,8 +12,13 @@ export interface ParsedAccountDiagnosis {
 
 export async function openExternalUrl(url: string): Promise<void> {
   if (isTauriEnvironment()) {
-    await openUrl(url);
-    return;
+    try {
+      await openUrl(url);
+      return;
+    } catch {
+      await invoke<void>('app_open_external_url', { url });
+      return;
+    }
   }
   window.open(url, '_blank', 'noopener,noreferrer');
 }

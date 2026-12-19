@@ -257,6 +257,7 @@ pub async fn account_update(
     }
     payload.proxy_url = normalize_and_validate_proxy_url(payload.proxy_url.as_deref())?;
 
+    let existing = state.db.get_account(&payload.account_id)?;
     let mut next_auth_type: Option<&str> = None;
     if let Some(raw_pwd) = payload.password.as_deref() {
         let clean_pwd = normalize_app_password(&payload.provider, &payload.imap_host, raw_pwd);
@@ -274,10 +275,37 @@ pub async fn account_update(
         }
     }
 
-    state.db.update_account(&payload, next_auth_type)?;
+    let connection_changed = !existing.email.eq_ignore_ascii_case(payload.email.trim())
+        || existing.provider != payload.provider.trim()
+        || existing.imap_host != payload.imap_host.trim()
+        || existing.imap_port != payload.imap_port
+        || existing.smtp_host != payload.smtp_host.trim()
+        || existing.smtp_port != payload.smtp_port
+        || existing.proxy_url != payload.proxy_url
+        || next_auth_type.is_some();
+
+    state
+        .db
+        .update_account_with_reconnect(&payload, next_auth_type, connection_changed)?;
     let updated = state.db.get_account(&payload.account_id)?;
-    state.sync_manager.start_or_restart_worker(updated.clone());
+    if connection_changed {
+        state.sync_manager.start_or_restart_worker(updated.clone());
+    }
     Ok(updated)
+}
+
+#[tauri::command]
+pub async fn account_update_color(
+    state: State<'_, AppState>,
+    account_id: String,
+    color_hex: String,
+) -> AppResult<AccountSummary> {
+    let clean_hex = color_hex.trim();
+    if clean_hex.is_empty() {
+        return Err(AppError::InvalidInput("账号标识色不能为空".to_string()));
+    }
+    state.db.update_account_color(&account_id, clean_hex)?;
+    state.db.get_account(&account_id)
 }
 
 #[tauri::command]
@@ -569,4 +597,18 @@ pub async fn window_set_theme(app: AppHandle, theme: String) -> AppResult<()> {
 pub async fn app_prepare_relaunch() -> AppResult<()> {
     crate::platform::window::QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn app_open_external_url(app: AppHandle, url: String) -> AppResult<()> {
+    let parsed = url::Url::parse(url.trim())
+        .map_err(|e| AppError::InvalidInput(format!("链接地址无效: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::InvalidInput(
+            "仅允许在浏览器中打开 http/https 链接".to_string(),
+        ));
+    }
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|e| AppError::Internal(format!("调起系统浏览器失败: {e}")))
 }

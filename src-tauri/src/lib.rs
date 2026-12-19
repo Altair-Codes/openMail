@@ -144,6 +144,7 @@ pub fn run() {
             commands::account_add_app_password,
             commands::account_start_gmail_oauth,
             commands::account_update,
+            commands::account_update_color,
             commands::account_update_proxy,
             commands::account_update_signature,
             commands::account_delete,
@@ -163,6 +164,7 @@ pub fn run() {
             commands::window_open_compose,
             commands::window_set_theme,
             commands::app_prepare_relaunch,
+            commands::app_open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running openMail application");

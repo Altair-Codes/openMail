@@ -16,6 +16,7 @@ import { mailApi } from '../../services/mailApi';
 import { useMailStore } from '../../stores/useMailStore';
 import type { MailProvider } from '../../types/mail';
 import { openExternalUrl } from '../../utils/accountDiagnostics';
+import { AccountColorPicker } from '../common/AccountColorPicker';
 
 type GmailAuthMode = 'oauth2' | 'app_password';
 
@@ -23,8 +24,6 @@ interface AccountWizardModalProps {
   open: boolean;
   onClose: () => void;
 }
-
-const COLORS = ['#007aff', '#3b82f6', '#e11d48', '#10b981', '#8b5cf6', '#f59e0b'];
 
 const PROVIDER_COLOR_MAP: Record<MailProvider, string> = {
   gmail: '#3b82f6',
@@ -607,20 +606,8 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
                   />
                 </div>
                 <div>
-                  <label className="block text-zinc-500 mb-1">账号标识色</label>
-                  <div className="flex items-center gap-2 h-9">
-                    {COLORS.map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => setColorHex(c)}
-                        style={{ backgroundColor: c }}
-                        className={`w-5 h-5 rounded-full cursor-pointer transition ${
-                          colorHex === c ? 'ring-2 ring-offset-2 ring-[#007aff]' : 'opacity-70'
-                        }`}
-                      />
-                    ))}
-                  </div>
+                  <label className="block text-zinc-500 mb-1.5">账号标识色（支持颜色盘自定义）</label>
+                  <AccountColorPicker value={colorHex} onChange={setColorHex} />
                 </div>
               </div>
 

@@ -2,7 +2,7 @@
 
 基于 **Tauri 2.0 + React 19 + Rust** 构建的跨平台多账号桌面邮件客户端，兼顾 macOS Sequoia Mail 视觉体验与 Windows 11 原生特性（Mica/Acrylic 毛玻璃、DPAPI 凭据库、Snap Layouts 与应用内签名热更新）。
 
-> **最新版本**：`v0.1.10` · **下载与更新**：[GitHub Releases](https://github.com/Altair-Codes/openMail/releases/latest)
+> **最新版本**：`v0.1.11` · **下载与更新**：[GitHub Releases](https://github.com/Altair-Codes/openMail/releases/latest)
 
 ---
 

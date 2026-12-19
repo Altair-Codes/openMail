@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
@@ -132,11 +132,16 @@ export function ComposeWindow() {
     [accounts, senderId],
   );
 
-  const switchSenderAccount = (account: AccountSummary) => {
+  const accountsRef = useRef<AccountSummary[]>(accounts);
+  useLayoutEffect(() => {
+    accountsRef.current = accounts;
+  }, [accounts]);
+
+  const switchSenderAccount = useCallback((account: AccountSummary) => {
     setSenderId(account.id);
     setSignature(account.signature);
     setStatusBanner(`已切换发件账号：${account.displayName} <${account.email}>`);
-  };
+  }, []);
 
   // Live sync when accounts are reordered in main window (updates dropdown & Alt+1~9 slots)
   useEffect(() => {
@@ -178,7 +183,7 @@ export function ComposeWindow() {
       const match = /^Digit([1-9])$/.exec(e.code);
       if (!match) return;
       const idx = Number.parseInt(match[1], 10) - 1;
-      const target = accounts[idx];
+      const target = accountsRef.current[idx];
       if (target) {
         e.preventDefault();
         switchSenderAccount(target);
@@ -186,7 +191,7 @@ export function ComposeWindow() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accounts]);
+  }, [switchSenderAccount]);
 
   const handleAttachFiles = (files: FileList | null) => {
     if (!files) return;

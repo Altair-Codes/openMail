@@ -88,10 +88,10 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     render(<ComposeWindow />);
     await waitFor(() => {
       expect(screen.getAllByText(/Alt\+3/).length).toBeGreaterThan(0);
+      expect((screen.getByLabelText('签名档') as HTMLTextAreaElement).value).toContain(
+        'Work Demo',
+      );
     });
-
-    const sigArea = screen.getByLabelText('签名档') as HTMLTextAreaElement;
-    expect(sigArea.value).toContain('Work Demo');
 
     // Press Alt+3 (switches to 3rd demo account)
     fireEvent.keyDown(window, { altKey: true, code: 'Digit3', key: '3' });
@@ -172,6 +172,15 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     render(<ComposeWindow />);
     await waitFor(() => {
       expect(screen.getAllByText(/Alt\+1/).length).toBeGreaterThan(0);
+      expect((screen.getByLabelText('签名档') as HTMLTextAreaElement).value).toContain(
+        'Dev Demo',
+      );
+    });
+    fireEvent.keyDown(window, { altKey: true, code: 'Digit2', key: '2' });
+    await waitFor(() => {
+      expect((screen.getByLabelText('签名档') as HTMLTextAreaElement).value).toContain(
+        'Work Demo',
+      );
     });
     fireEvent.keyDown(window, { altKey: true, code: 'Digit1', key: '1' });
     await waitFor(() => {

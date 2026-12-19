@@ -5,6 +5,7 @@ import {
   ArrowDownToLine,
   CheckCircle2,
   ChevronDown,
+  Copy,
   Database,
   ExternalLink,
   Eye,
@@ -12,9 +13,12 @@ import {
   Globe,
   Key,
   Loader2,
+  Lock,
+  LockOpen,
   Plus,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -94,6 +98,55 @@ export function SettingsModal({
   const [gmailClientSecret, setGmailClientSecret] = useState('');
   const [detectedSystemProxy, setDetectedSystemProxy] = useState<string | null>(null);
 
+  // Vault PIN / password unlock states for viewing stored app passwords
+  const [unlockPanelOpen, setUnlockPanelOpen] = useState(false);
+  const [unlockPinInput, setUnlockPinInput] = useState('');
+  const [unlockPinConfirm, setUnlockPinConfirm] = useState('');
+  const [unlockLoading, setUnlockLoading] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [revealedPassword, setRevealedPassword] = useState<string | null>(null);
+  const [revealSecondsLeft, setRevealSecondsLeft] = useState(0);
+
+  // Global security lock management card states
+  const [pinMgrMode, setPinMgrMode] = useState<'idle' | 'set' | 'change' | 'clear'>('idle');
+  const [pinMgrCurrent, setPinMgrCurrent] = useState('');
+  const [pinMgrNew, setPinMgrNew] = useState('');
+  const [pinMgrConfirm, setPinMgrConfirm] = useState('');
+  const [pinMgrBusy, setPinMgrBusy] = useState(false);
+  const [pinMgrError, setPinMgrError] = useState<string | null>(null);
+
+  const resetRevealState = useCallback(() => {
+    setUnlockPanelOpen(false);
+    setUnlockPinInput('');
+    setUnlockPinConfirm('');
+    setUnlockLoading(false);
+    setUnlockError(null);
+    setRevealedPassword(null);
+    setRevealSecondsLeft(0);
+  }, []);
+
+  const resetPinMgrState = useCallback(() => {
+    setPinMgrMode('idle');
+    setPinMgrCurrent('');
+    setPinMgrNew('');
+    setPinMgrConfirm('');
+    setPinMgrBusy(false);
+    setPinMgrError(null);
+  }, []);
+
+  useEffect(() => {
+    if (revealedPassword === null) return;
+    if (revealSecondsLeft <= 0) {
+      setRevealedPassword(null);
+      setRevealSecondsLeft(0);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setRevealSecondsLeft((prev) => prev - 1);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [revealedPassword, revealSecondsLeft]);
+
   useEffect(() => {
     if (!open) return;
     let active = true;
@@ -128,7 +181,8 @@ export function SettingsModal({
     setAccountErrorMsg(null);
     setConfirmDelete(false);
     setShowRawDiagnosis(false);
-  }, []);
+    resetRevealState();
+  }, [resetRevealState]);
 
   const isSingleAccountMode = initialAccount !== null;
 
@@ -148,6 +202,8 @@ export function SettingsModal({
     if (!open) {
       loadedFormKeyRef.current = null;
       autoTestedKeyRef.current = null;
+      resetRevealState();
+      resetPinMgrState();
       return;
     }
     if (initialAccount) {
@@ -156,7 +212,7 @@ export function SettingsModal({
     } else {
       setTab('general');
     }
-  }, [open, initialAccount]);
+  }, [open, initialAccount, resetRevealState, resetPinMgrState]);
 
   useEffect(() => {
     if (!open) return;
@@ -281,6 +337,7 @@ export function SettingsModal({
     );
     setPasswordInput('');
     setShowPassword(false);
+    resetRevealState();
     await refreshData();
     return updated;
   };
@@ -375,6 +432,115 @@ export function SettingsModal({
     setGmailClientSecret('');
     showToast('Gmail OAuth2 Client 凭据已安全存入系统密钥库');
   };
+
+  const handleUnlockReveal = async () => {
+    if (!activeAccount) return;
+    setUnlockError(null);
+    const isSettingFirstPin = !settings.vaultPinConfigured;
+    if (unlockPinInput.trim().length === 0) {
+      setUnlockError('请输入解锁 PIN / 密码');
+      return;
+    }
+    if (unlockPinInput.length < 4 || unlockPinInput.length > 32) {
+      setUnlockError('解锁 PIN / 密码长度需为 4 至 32 位');
+      return;
+    }
+    if (isSettingFirstPin && unlockPinInput !== unlockPinConfirm) {
+      setUnlockError('两次输入的 PIN / 密码不一致');
+      return;
+    }
+
+    setUnlockLoading(true);
+    try {
+      let pinToUse = unlockPinInput;
+      if (isSettingFirstPin) {
+        const updatedSettings = await mailApi.vaultPinSet(
+          pinToUse,
+          null,
+          settings.demoMode,
+        );
+        useMailStore.setState({ settings: updatedSettings });
+        showToast('已启用凭据查看安全锁');
+      }
+      const pwd = await mailApi.accountRevealPassword(
+        activeAccount.id,
+        pinToUse,
+        settings.demoMode,
+      );
+      setRevealedPassword(pwd);
+      setRevealSecondsLeft(30);
+      setUnlockPanelOpen(false);
+      setUnlockPinInput('');
+      setUnlockPinConfirm('');
+      pinToUse = '';
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnlockLoading(false);
+    }
+  };
+
+  const handleCopyRevealedPassword = async () => {
+    if (!revealedPassword) return;
+    try {
+      await navigator.clipboard?.writeText(revealedPassword);
+      showToast('已复制已存授权码');
+    } catch {
+      showToast('复制失败，请手动选中复制');
+    }
+  };
+
+  const handlePinMgrSubmit = async () => {
+    setPinMgrError(null);
+    setPinMgrBusy(true);
+    try {
+      if (pinMgrMode === 'set' || pinMgrMode === 'change') {
+        if (pinMgrMode === 'change' && !pinMgrCurrent) {
+          setPinMgrError('请输入原解锁 PIN / 密码');
+          setPinMgrBusy(false);
+          return;
+        }
+        if (pinMgrNew.length < 4 || pinMgrNew.length > 32) {
+          setPinMgrError('新 PIN / 密码长度需为 4 至 32 位');
+          setPinMgrBusy(false);
+          return;
+        }
+        if (pinMgrNew !== pinMgrConfirm) {
+          setPinMgrError('两次输入的新 PIN / 密码不一致');
+          setPinMgrBusy(false);
+          return;
+        }
+        const updated = await mailApi.vaultPinSet(
+          pinMgrNew,
+          pinMgrMode === 'change' ? pinMgrCurrent : null,
+          settings.demoMode,
+        );
+        useMailStore.setState({ settings: updated });
+        showToast(pinMgrMode === 'change' ? '已更新凭据查看安全锁' : '已启用凭据查看安全锁');
+        resetPinMgrState();
+      } else if (pinMgrMode === 'clear') {
+        if (!pinMgrCurrent) {
+          setPinMgrError('请输入当前解锁 PIN / 密码以确认移除');
+          setPinMgrBusy(false);
+          return;
+        }
+        const updated = await mailApi.vaultPinClear(pinMgrCurrent, settings.demoMode);
+        useMailStore.setState({ settings: updated });
+        resetRevealState();
+        resetPinMgrState();
+        showToast('已移除凭据查看安全锁');
+      }
+    } catch (err) {
+      setPinMgrError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPinMgrBusy(false);
+    }
+  };
+
+  const formattedRevealedPassword =
+    revealedPassword && providerInput === 'gmail' && revealedPassword.length === 16
+      ? revealedPassword.replace(/(.{4})(?=.)/g, '$1 ')
+      : revealedPassword;
 
   const activeDiagnosis = activeAccount ? parseAccountDiagnosis(activeAccount) : null;
 
@@ -572,26 +738,54 @@ export function SettingsModal({
                           </div>
                         </div>
                       ) : (
-                        <div>
-                          <div className="flex items-center justify-between gap-2 mb-1">
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
                             <label className="text-zinc-500">
                               {providerInput === 'gmail'
                                 ? 'Google 16 位应用专用密码（留空保持不变）'
                                 : '客户端授权码 / 应用专用密码（留空保持不变）'}
                             </label>
-                            {providerInput === 'gmail' && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleOpenExternal('https://myaccount.google.com/apppasswords')
-                                }
-                                className="inline-flex items-center gap-1 text-[11px] text-[#007aff] hover:underline cursor-pointer"
-                              >
-                                <ExternalLink className="w-3 h-3" />
-                                <span>前往 Google 生成应用专用密码</span>
-                              </button>
-                            )}
+                            <div className="flex items-center gap-3">
+                              {revealedPassword !== null ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRevealedPassword(null);
+                                    setRevealSecondsLeft(0);
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                                >
+                                  <LockOpen className="w-3 h-3" />
+                                  <span>已解锁 · {revealSecondsLeft}s</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setUnlockPanelOpen((v) => !v);
+                                    setUnlockError(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                                >
+                                  <Lock className="w-3 h-3" />
+                                  <span>{unlockPanelOpen ? '收起解锁' : '解锁查看已存密码'}</span>
+                                </button>
+                              )}
+                              {providerInput === 'gmail' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleOpenExternal('https://myaccount.google.com/apppasswords')
+                                  }
+                                  className="inline-flex items-center gap-1 text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>前往 Google 生成应用专用密码</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
+
                           <div className="relative">
                             <input
                               type={showPassword ? 'text' : 'password'}
@@ -614,6 +808,130 @@ export function SettingsModal({
                               )}
                             </button>
                           </div>
+
+                          {unlockPanelOpen && revealedPassword === null && (
+                            <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-800/70 border border-black/8 dark:border-white/10 space-y-2">
+                              <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-200">
+                                <ShieldCheck className="w-3.5 h-3.5 text-[#007aff]" />
+                                <span>
+                                  {settings.vaultPinConfigured
+                                    ? '输入解锁 PIN / 密码以查看已存授权码'
+                                    : '首次查看需设置安全锁（4–32 位 PIN 码或密码）'}
+                                </span>
+                              </div>
+                              <div
+                                className={`grid gap-2 ${
+                                  settings.vaultPinConfigured ? 'grid-cols-1 sm:grid-cols-[1fr_auto]' : 'grid-cols-1 sm:grid-cols-2'
+                                }`}
+                              >
+                                <input
+                                  type="password"
+                                  autoComplete="off"
+                                  value={unlockPinInput}
+                                  onChange={(e) => setUnlockPinInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && settings.vaultPinConfigured) {
+                                      e.preventDefault();
+                                      void handleUnlockReveal();
+                                    }
+                                  }}
+                                  placeholder={
+                                    settings.vaultPinConfigured
+                                      ? '输入 PIN 码或解锁密码'
+                                      : '设置 PIN / 解锁密码（4–32 位）'
+                                  }
+                                  className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                                />
+                                {!settings.vaultPinConfigured ? (
+                                  <input
+                                    type="password"
+                                    autoComplete="off"
+                                    value={unlockPinConfirm}
+                                    onChange={(e) => setUnlockPinConfirm(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        void handleUnlockReveal();
+                                      }
+                                    }}
+                                    placeholder="再次确认 PIN / 解锁密码"
+                                    className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                                  />
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={unlockLoading}
+                                    onClick={() => void handleUnlockReveal()}
+                                    className="h-8 px-3.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] disabled:opacity-50 inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                                  >
+                                    {unlockLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                                    <span>解锁查看</span>
+                                  </button>
+                                )}
+                              </div>
+                              {!settings.vaultPinConfigured && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                                    仅以 PBKDF2-HMAC-SHA256 加盐哈希存入系统钥匙串，不保存明文 PIN。
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={unlockLoading}
+                                    onClick={() => void handleUnlockReveal()}
+                                    className="h-8 px-3.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                                  >
+                                    {unlockLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                                    <span>设置并解锁查看</span>
+                                  </button>
+                                </div>
+                              )}
+                              {unlockError && (
+                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                  {unlockError}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {revealedPassword !== null && (
+                            <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-200">
+                                  <LockOpen className="w-3.5 h-3.5" />
+                                  <span>已解密显示（{revealSecondsLeft}s 后自动隐藏）</span>
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyRevealedPassword()}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/80 dark:bg-zinc-900/70 border border-emerald-500/30 text-[11px] text-emerald-800 dark:text-emerald-200 hover:bg-white cursor-pointer"
+                                  >
+                                    <Copy className="w-3 h-3" />
+                                    <span>复制</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRevealedPassword(null);
+                                      setRevealSecondsLeft(0);
+                                    }}
+                                    className="text-[11px] text-zinc-600 dark:text-zinc-300 hover:underline cursor-pointer"
+                                  >
+                                    立即隐藏
+                                  </button>
+                                </div>
+                              </div>
+                              <div
+                                data-testid="revealed-account-password"
+                                className="px-2.5 py-1.5 rounded-lg bg-white/85 dark:bg-zinc-900/85 border border-emerald-500/20 font-mono text-[13px] tracking-wider text-zinc-900 dark:text-zinc-100 select-all break-all"
+                              >
+                                {formattedRevealedPassword}
+                              </div>
+                              <p className="text-[10.5px] text-emerald-900/75 dark:text-emerald-200/75">
+                                此处仅作只读核对，不会修改已保存凭据或触发重连。
+                              </p>
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -965,6 +1283,136 @@ export function SettingsModal({
                   checked={settings.demoMode}
                   onChange={(e) => void setDemoMode(e.target.checked)}
                 />
+              </div>
+
+              {/* Security lock (PIN / password) for revealing stored app passwords */}
+              <div className="p-3.5 rounded-xl border border-black/8 dark:border-white/10 bg-zinc-50/70 dark:bg-zinc-800/40 space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="font-medium flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4 text-[#007aff]" />
+                      <span>凭据查看安全锁（PIN / 解锁密码）</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium ${
+                          settings.vaultPinConfigured
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-black/6 dark:bg-white/10 text-zinc-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        {settings.vaultPinConfigured ? '已启用' : '未设置'}
+                      </span>
+                    </div>
+                    <p className="text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      保护账号设置中已存 16 位应用专用密码 / 授权码的只读查看；仅在系统钥匙串保存加盐哈希，连续输错 5 次锁定 60 秒。
+                    </p>
+                  </div>
+
+                  {pinMgrMode === 'idle' && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!settings.vaultPinConfigured ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPinMgrMode('set');
+                            setPinMgrError(null);
+                          }}
+                          className="px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-zinc-900 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                        >
+                          设置安全锁
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPinMgrMode('change');
+                              setPinMgrError(null);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-zinc-900 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                          >
+                            修改
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPinMgrMode('clear');
+                              setPinMgrError(null);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-500/12 cursor-pointer"
+                          >
+                            移除
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {pinMgrMode !== 'idle' && (
+                  <div className="pt-2 border-t border-black/6 dark:border-white/8 space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {(pinMgrMode === 'change' || pinMgrMode === 'clear') && (
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={pinMgrCurrent}
+                          onChange={(e) => setPinMgrCurrent(e.target.value)}
+                          placeholder="输入当前 PIN / 解锁密码"
+                          className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                        />
+                      )}
+                      {(pinMgrMode === 'set' || pinMgrMode === 'change') && (
+                        <>
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={pinMgrNew}
+                            onChange={(e) => setPinMgrNew(e.target.value)}
+                            placeholder="新 PIN / 解锁密码（4–32 位）"
+                            className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                          />
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            value={pinMgrConfirm}
+                            onChange={(e) => setPinMgrConfirm(e.target.value)}
+                            placeholder="再次确认新 PIN / 解锁密码"
+                            className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                          />
+                        </>
+                      )}
+                    </div>
+                    {pinMgrError && (
+                      <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                        {pinMgrError}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={resetPinMgrState}
+                        className="px-3 py-1 rounded-lg border border-black/12 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pinMgrBusy}
+                        onClick={() => void handlePinMgrSubmit()}
+                        className={`px-3 py-1 rounded-lg text-white font-medium disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer ${
+                          pinMgrMode === 'clear'
+                            ? 'bg-rose-600 hover:bg-rose-700'
+                            : 'bg-[#007aff] hover:bg-[#0066d6]'
+                        }`}
+                      >
+                        {pinMgrBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <span>
+                          {pinMgrMode === 'clear' ? '确认移除安全锁' : '保存安全锁'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* In-app GitHub Release Updater */}

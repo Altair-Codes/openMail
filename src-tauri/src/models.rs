@@ -267,6 +267,7 @@ pub struct AppSettings {
     pub demo_mode: bool,
     pub gmail_client_id_configured: bool,
     pub gmail_client_id_preview: Option<String>,
+    pub vault_pin_configured: bool,
     pub category_order: Vec<String>,
 }
 
@@ -281,6 +282,7 @@ impl Default for AppSettings {
             demo_mode: false,
             gmail_client_id_configured: false,
             gmail_client_id_preview: None,
+            vault_pin_configured: false,
             category_order: default_category_order(),
         }
     }

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tracing::warn;
@@ -24,10 +24,12 @@ use crate::models::{
 use crate::platform::window::open_compose_window;
 use crate::security::file_crypto::FileCrypto;
 use crate::security::vault::{AccountSecret, GmailOAuthClientSecret, VaultStore};
+use crate::security::vault_lock::{VaultLockGuard, VaultPinRecord};
 
 pub struct AppState {
     pub db: Database,
     pub vault: Arc<dyn VaultStore>,
+    pub vault_lock: Mutex<VaultLockGuard>,
     pub file_crypto: FileCrypto,
     pub sync_manager: SyncManager,
     pub outbox_router: OutboxRouter,
@@ -53,6 +55,7 @@ pub async fn settings_get(state: State<'_, AppState>) -> AppResult<AppSettings> 
                 + "...",
         );
     }
+    settings.vault_pin_configured = state.vault.load_vault_pin()?.is_some();
     Ok(settings)
 }
 
@@ -85,6 +88,84 @@ pub async fn settings_set_gmail_oauth_client(
         },
     })?;
     settings_get(state).await
+}
+
+fn verify_existing_pin(state: &AppState, pin: &str) -> AppResult<()> {
+    {
+        let mut guard = state
+            .vault_lock
+            .lock()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        guard.check_allowed()?;
+    }
+
+    let record = state
+        .vault
+        .load_vault_pin()?
+        .ok_or_else(|| AppError::NotFound("尚未设置凭据查看安全锁，请先设置 PIN 码或解锁密码".to_string()))?;
+
+    let valid = record.verify(pin);
+    let mut guard = state
+        .vault_lock
+        .lock()
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    if valid {
+        guard.record_success();
+        Ok(())
+    } else {
+        Err(guard.record_failure())
+    }
+}
+
+#[tauri::command]
+pub async fn vault_pin_set(
+    state: State<'_, AppState>,
+    new_pin: String,
+    current_pin: Option<String>,
+) -> AppResult<AppSettings> {
+    if state.vault.load_vault_pin()?.is_some() {
+        let provided = current_pin.as_deref().unwrap_or("");
+        verify_existing_pin(&state, provided)?;
+    }
+    let record = VaultPinRecord::from_pin(&new_pin)?;
+    state.vault.save_vault_pin(&record)?;
+    if let Ok(mut guard) = state.vault_lock.lock() {
+        guard.record_success();
+    }
+    settings_get(state).await
+}
+
+#[tauri::command]
+pub async fn vault_pin_clear(
+    state: State<'_, AppState>,
+    current_pin: String,
+) -> AppResult<AppSettings> {
+    verify_existing_pin(&state, &current_pin)?;
+    state.vault.delete_vault_pin()?;
+    if let Ok(mut guard) = state.vault_lock.lock() {
+        guard.record_success();
+    }
+    settings_get(state).await
+}
+
+#[tauri::command]
+pub async fn account_reveal_password(
+    state: State<'_, AppState>,
+    account_id: String,
+    pin: String,
+) -> AppResult<String> {
+    verify_existing_pin(&state, &pin)?;
+    let _account = state.db.get_account(&account_id)?;
+    let secret = state.vault.load_account_secret(&account_id)?;
+    secret
+        .password
+        .clone()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::NotFound(
+                "当前账号未存储应用专用密码（可能使用 OAuth 2.0 授权）".to_string(),
+            )
+        })
 }
 
 #[tauri::command]

@@ -140,6 +140,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     demoMode: false,
     gmailClientIdConfigured: false,
     gmailClientIdPreview: null,
+    vaultPinConfigured: false,
     categoryOrder: ['primary', 'transactions', 'updates', 'promotions'],
   },
   accounts: [],

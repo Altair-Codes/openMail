@@ -106,6 +106,7 @@ pub fn run() {
             app.manage(AppState {
                 db,
                 vault,
+                vault_lock: std::sync::Mutex::new(crate::security::vault_lock::VaultLockGuard::new()),
                 file_crypto,
                 sync_manager,
                 outbox_router,
@@ -138,6 +139,9 @@ pub fn run() {
             commands::settings_get,
             commands::settings_update,
             commands::settings_set_gmail_oauth_client,
+            commands::vault_pin_set,
+            commands::vault_pin_clear,
+            commands::account_reveal_password,
             commands::accounts_list,
             commands::accounts_reorder,
             commands::folders_list,

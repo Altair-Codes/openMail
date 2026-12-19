@@ -208,6 +208,7 @@ export interface AppSettings {
   demoMode: boolean;
   gmailClientIdConfigured: boolean;
   gmailClientIdPreview: string | null;
+  vaultPinConfigured: boolean;
   categoryOrder: MessageCategory[];
 }
 

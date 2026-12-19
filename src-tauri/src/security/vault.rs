@@ -6,10 +6,12 @@ use std::sync::Mutex;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{AppError, AppResult};
+use crate::security::vault_lock::VaultPinRecord;
 
 const KEYRING_SERVICE: &str = "openmail";
 const MASTER_KEY_ACCOUNT: &str = "__master_db_key__";
 const GMAIL_CLIENT_ACCOUNT: &str = "__gmail_oauth_client__";
+const VAULT_PIN_ACCOUNT: &str = "__vault_unlock_pin__";
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct AccountSecret {
@@ -65,6 +67,9 @@ pub trait VaultStore: Send + Sync {
     fn delete_account_secret(&self, account_id: &str) -> AppResult<()>;
     fn save_gmail_oauth_client(&self, client: &GmailOAuthClientSecret) -> AppResult<()>;
     fn load_gmail_oauth_client(&self) -> AppResult<Option<GmailOAuthClientSecret>>;
+    fn save_vault_pin(&self, record: &VaultPinRecord) -> AppResult<()>;
+    fn load_vault_pin(&self) -> AppResult<Option<VaultPinRecord>>;
+    fn delete_vault_pin(&self) -> AppResult<()>;
 }
 
 pub struct KeyringVault;
@@ -186,6 +191,29 @@ impl VaultStore for KeyringVault {
         }
         Ok(None)
     }
+
+    fn save_vault_pin(&self, record: &VaultPinRecord) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(VAULT_PIN_ACCOUNT);
+        let json = Zeroizing::new(
+            serde_json::to_string(record).map_err(|e| AppError::Crypto(e.to_string()))?,
+        );
+        self.raw_set(&key_name, &json)
+    }
+
+    fn load_vault_pin(&self) -> AppResult<Option<VaultPinRecord>> {
+        let key_name = self.credential_key_for_account(VAULT_PIN_ACCOUNT);
+        if let Some(json) = self.raw_get(&key_name)? {
+            let parsed: VaultPinRecord =
+                serde_json::from_str(&json).map_err(|e| AppError::Crypto(e.to_string()))?;
+            return Ok(Some(parsed));
+        }
+        Ok(None)
+    }
+
+    fn delete_vault_pin(&self) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(VAULT_PIN_ACCOUNT);
+        self.raw_delete(&key_name)
+    }
 }
 
 /// Deterministic in-memory vault for automated unit/integration tests without touching OS Keychain
@@ -256,5 +284,32 @@ impl VaultStore for MemoryVault {
             return Ok(Some(parsed));
         }
         Ok(None)
+    }
+
+    fn save_vault_pin(&self, record: &VaultPinRecord) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(VAULT_PIN_ACCOUNT);
+        let json = Zeroizing::new(
+            serde_json::to_string(record).map_err(|e| AppError::Crypto(e.to_string()))?,
+        );
+        let mut guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        guard.insert(key_name, json.to_string());
+        Ok(())
+    }
+
+    fn load_vault_pin(&self) -> AppResult<Option<VaultPinRecord>> {
+        let key_name = self.credential_key_for_account(VAULT_PIN_ACCOUNT);
+        let guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        if let Some(raw) = guard.get(&key_name) {
+            let parsed = serde_json::from_str(raw).map_err(|e| AppError::Crypto(e.to_string()))?;
+            return Ok(Some(parsed));
+        }
+        Ok(None)
+    }
+
+    fn delete_vault_pin(&self) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(VAULT_PIN_ACCOUNT);
+        let mut guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        guard.remove(&key_name);
+        Ok(())
     }
 }

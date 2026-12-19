@@ -778,4 +778,58 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       expect(updated?.syncStatus).toBe(originalStatus);
     });
   });
+
+  it('sets vault PIN and unlocks stored 16-char app password read-only without marking form dirty', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+    useMailStore.setState((s) => ({
+      settings: { ...s.settings, vaultPinConfigured: false },
+    }));
+
+    const appPwdAccount = useMailStore
+      .getState()
+      .accounts.find((a) => a.authType === 'app_password' && a.provider === 'gmail') ??
+      useMailStore.getState().accounts.find((a) => a.authType === 'app_password')!;
+    expect(appPwdAccount).toBeDefined();
+
+    render(<SettingsModal open initialAccount={appPwdAccount} onClose={() => {}} />);
+
+    // Open unlock panel for first-time PIN setup
+    fireEvent.click(screen.getByRole('button', { name: '解锁查看已存密码' }));
+    fireEvent.change(screen.getByPlaceholderText('设置 PIN / 解锁密码（4–32 位）'), {
+      target: { value: '246810' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('再次确认 PIN / 解锁密码'), {
+      target: { value: '246810' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '设置并解锁查看' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('revealed-account-password')).toBeInTheDocument();
+      expect(useMailStore.getState().settings.vaultPinConfigured).toBe(true);
+    });
+    // Must not flip save button to 保存并重连
+    expect(screen.getByRole('button', { name: '保存设置' })).toBeInTheDocument();
+
+    // Hide manually
+    fireEvent.click(screen.getByRole('button', { name: '立即隐藏' }));
+    expect(screen.queryByTestId('revealed-account-password')).not.toBeInTheDocument();
+
+    // Reopen and verify wrong PIN is rejected
+    fireEvent.click(screen.getByRole('button', { name: '解锁查看已存密码' }));
+    const pinInput = screen.getByPlaceholderText('输入 PIN 码或解锁密码');
+    fireEvent.change(pinInput, { target: { value: '111111' } });
+    fireEvent.click(screen.getByRole('button', { name: '解锁查看' }));
+    await waitFor(() => {
+      expect(screen.getByText('解锁 PIN / 密码错误')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('revealed-account-password')).not.toBeInTheDocument();
+
+    // Correct PIN reveals password again
+    fireEvent.change(pinInput, { target: { value: '246810' } });
+    fireEvent.click(screen.getByRole('button', { name: '解锁查看' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('revealed-account-password')).toBeInTheDocument();
+    });
+  });
 });

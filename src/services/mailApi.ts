@@ -50,6 +50,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   demoMode: false,
   gmailClientIdConfigured: false,
   gmailClientIdPreview: null,
+  vaultPinConfigured: false,
   categoryOrder: [...DEFAULT_CATEGORY_ORDER],
 };
 
@@ -59,6 +60,8 @@ class DemoSandbox {
   folders: FolderSummary[];
   messages: MessageDetail[];
   outbox: OutboxItem[];
+  vaultPin: string | null = null;
+  accountPasswords: Map<string, string> = new Map();
 
   constructor(populated: boolean) {
     if (populated) {
@@ -66,6 +69,7 @@ class DemoSandbox {
       this.folders = createDemoFolders(this.accounts);
       this.messages = createDemoMessages();
       this.outbox = [];
+      this.seedPasswords();
     } else {
       this.accounts = [];
       this.folders = [];
@@ -74,17 +78,32 @@ class DemoSandbox {
     }
   }
 
+  private seedPasswords() {
+    this.accountPasswords.clear();
+    for (const acc of this.accounts) {
+      if (acc.authType === 'app_password') {
+        this.accountPasswords.set(
+          acc.id,
+          acc.provider === 'gmail' ? 'demoabcd1234efgh' : 'demo-auth-code-9988',
+        );
+      }
+    }
+  }
+
   reset(populated = true) {
+    this.vaultPin = null;
     if (populated) {
       this.accounts = createDemoAccounts();
       this.folders = createDemoFolders(this.accounts);
       this.messages = createDemoMessages();
       this.outbox = [];
+      this.seedPasswords();
     } else {
       this.accounts = [];
       this.folders = [];
       this.messages = [];
       this.outbox = [];
+      this.accountPasswords.clear();
     }
   }
 
@@ -210,6 +229,65 @@ export const mailApi = {
     });
   },
 
+  async vaultPinSet(
+    newPin: string,
+    currentPin: string | null,
+    demoMode: boolean,
+  ): Promise<AppSettings> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      if (sb.vaultPin !== null && sb.vaultPin !== (currentPin ?? '')) {
+        throw new Error('原解锁 PIN / 密码错误');
+      }
+      if (!newPin.trim() || newPin.length < 4 || newPin.length > 32) {
+        throw new Error('解锁 PIN / 密码长度需为 4 至 32 位');
+      }
+      sb.vaultPin = newPin;
+      return saveLocalSettings({ vaultPinConfigured: true });
+    }
+    return invoke<AppSettings>('vault_pin_set', {
+      newPin,
+      currentPin: currentPin ?? null,
+    });
+  },
+
+  async vaultPinClear(currentPin: string, demoMode: boolean): Promise<AppSettings> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      if (sb.vaultPin === null) {
+        throw new Error('尚未设置凭据查看安全锁');
+      }
+      if (sb.vaultPin !== currentPin) {
+        throw new Error('解锁 PIN / 密码错误');
+      }
+      sb.vaultPin = null;
+      return saveLocalSettings({ vaultPinConfigured: false });
+    }
+    return invoke<AppSettings>('vault_pin_clear', { currentPin });
+  },
+
+  async accountRevealPassword(
+    accountId: string,
+    pin: string,
+    demoMode: boolean,
+  ): Promise<string> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      if (sb.vaultPin === null) {
+        throw new Error('尚未设置凭据查看安全锁，请先设置 PIN 码或解锁密码');
+      }
+      if (sb.vaultPin !== pin) {
+        throw new Error('解锁 PIN / 密码错误');
+      }
+      const pwd = sb.accountPasswords.get(accountId);
+      if (!pwd) {
+        throw new Error('当前账号未存储应用专用密码（可能使用 OAuth 2.0 授权）');
+      }
+      return pwd;
+    }
+    return invoke<string>('account_reveal_password', { accountId, pin });
+  },
+
   async accountsList(demoMode: boolean): Promise<AccountSummary[]> {
     const sb = pickSandbox(demoMode);
     if (sb) {
@@ -271,6 +349,7 @@ export const mailApi = {
         statusDetail: 'Demo 模拟接入成功',
       };
       sb.accounts.push(acc);
+      sb.accountPasswords.set(id, payload.password);
       sb.folders.push(...createDemoFolders([acc]));
       return structuredClone(acc);
     }
@@ -361,6 +440,12 @@ export const mailApi = {
       target.colorHex = payload.colorHex;
       if (passwordChanged) {
         target.authType = 'app_password';
+        sb.accountPasswords.set(
+          target.id,
+          payload.provider === 'gmail'
+            ? (payload.password ?? '').replace(/\s+/g, '')
+            : (payload.password ?? ''),
+        );
       }
       if (connectionChanged) {
         target.syncStatus = 'online';

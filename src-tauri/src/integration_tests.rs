@@ -1889,3 +1889,50 @@ fn account_appearance_update_and_color_update_preserve_online_status() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vault_pin_protects_and_reveals_stored_account_password() {
+    use crate::security::vault_lock::{VaultLockGuard, VaultPinRecord};
+
+    let vault = MemoryVault::new();
+    assert!(vault.load_vault_pin().unwrap().is_none());
+
+    // Store a 16-char Gmail App Password
+    vault
+        .save_account_secret(
+            "acc-gmail-pin",
+            &AccountSecret {
+                password: Some("abcd1234efgh5678".to_string()),
+                access_token: None,
+                refresh_token: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+
+    // Save PBKDF2-HMAC-SHA256 PIN record (never stores plaintext PIN)
+    let record = VaultPinRecord::from_pin("846291").unwrap();
+    vault.save_vault_pin(&record).unwrap();
+    let loaded = vault.load_vault_pin().unwrap().unwrap();
+    assert_ne!(loaded.hash_hex, "846291");
+    assert!(!loaded.salt_hex.is_empty());
+
+    // Wrong PIN fails and triggers lockout after 5 attempts
+    let mut guard = VaultLockGuard::new();
+    for _ in 0..5 {
+        assert!(guard.check_allowed().is_ok());
+        assert!(!loaded.verify("000000"));
+        let _ = guard.record_failure();
+    }
+    assert!(guard.check_allowed().is_err());
+
+    // Reset guard and verify legitimate reveal + deletion
+    guard.record_success();
+    assert!(guard.check_allowed().is_ok());
+    assert!(loaded.verify("846291"));
+    let secret = vault.load_account_secret("acc-gmail-pin").unwrap();
+    assert_eq!(secret.password.as_deref(), Some("abcd1234efgh5678"));
+
+    vault.delete_vault_pin().unwrap();
+    assert!(vault.load_vault_pin().unwrap().is_none());
+}

@@ -199,6 +199,111 @@ export interface OutboxItem {
   createdAt: number;
 }
 
+export type AiProviderId =
+  | 'deepseek'
+  | 'kimi'
+  | 'glm'
+  | 'minimax'
+  | 'qwen'
+  | 'openai_custom';
+
+export interface AiProviderConfig {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  proxyUrl: string | null;
+  apiKeyConfigured: boolean;
+  apiKeyPreview: string | null;
+}
+
+export interface SaveAiProviderInput {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  proxyUrl: string | null;
+  apiKey: string | null;
+  setActive: boolean;
+}
+
+export interface AiTestResult {
+  ok: boolean;
+  latencyMs: number;
+  model: string;
+  replyPreview: string;
+}
+
+export type AiDigestRange = 'today' | 'week' | 'recent';
+
+export interface AiDigestInput {
+  range: AiDigestRange;
+  accountId: string | null;
+  providerId: string | null;
+  useAi: boolean;
+  applyReclassify: boolean;
+}
+
+export interface AiDigestHighlight {
+  messageId: string;
+  sender: string;
+  subject: string;
+  category: MessageCategory;
+  receivedAt: number;
+}
+
+export interface AiDigestActionItem {
+  messageId: string | null;
+  title: string;
+  detail: string;
+}
+
+export interface AiDigestCategoryCard {
+  category: MessageCategory;
+  label: string;
+  count: number;
+  unreadCount: number;
+  senderCount: number;
+  topSenders: string[];
+  summary: string;
+  highlights: AiDigestHighlight[];
+}
+
+export interface AiDigestReport {
+  rangeLabel: string;
+  totalCount: number;
+  unreadCount: number;
+  senderCount: number;
+  generatedAt: number;
+  usedAi: boolean;
+  providerName: string | null;
+  model: string | null;
+  overview: string;
+  actionItems: AiDigestActionItem[];
+  categories: AiDigestCategoryCard[];
+  reclassifiedCount: number;
+  aiError: string | null;
+}
+
+export type AiComposeTone = 'formal' | 'concise' | 'friendly' | 'english' | 'polish';
+
+export interface AiComposeInput {
+  providerId: string | null;
+  prompt: string;
+  tone: AiComposeTone;
+  currentSubject: string | null;
+  currentBody: string | null;
+  replyToId: string | null;
+  recipientHint: string | null;
+}
+
+export interface AiComposeDraft {
+  subject: string;
+  body: string;
+  providerName: string;
+  model: string;
+}
+
 export interface AppSettings {
   theme: 'system' | 'light' | 'dark';
   sidebarWidth: number;
@@ -211,6 +316,8 @@ export interface AppSettings {
   vaultPinConfigured: boolean;
   autoLoadRemoteImages: boolean;
   defaultSendAccountId: string | null;
+  activeAiProviderId: string | null;
+  aiProviders: AiProviderConfig[];
   categoryOrder: MessageCategory[];
 }
 

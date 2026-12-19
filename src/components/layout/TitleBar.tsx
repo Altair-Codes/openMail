@@ -14,6 +14,7 @@ import {
   ReplyAll,
   Search,
   Settings,
+  Sparkles,
   Square,
   Sun,
   Trash2,
@@ -27,9 +28,10 @@ import { resolveEffectiveDark } from '../../utils/themeTransition';
 interface TitleBarProps {
   onOpenSettings: () => void;
   onOpenAddAccount: () => void;
+  onOpenAiDigest?: () => void;
 }
 
-export function TitleBar({ onOpenSettings, onOpenAddAccount }: TitleBarProps) {
+export function TitleBar({ onOpenSettings, onOpenAddAccount, onOpenAiDigest }: TitleBarProps) {
   const {
     settings,
     accounts,
@@ -184,6 +186,18 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount }: TitleBarProps) {
             className="p-1.5 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 text-zinc-700 dark:text-zinc-200 transition cursor-pointer"
           >
             <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin text-[#007aff]' : ''}`} />
+          </button>
+        )}
+
+        {hasAccounts && onOpenAiDigest && (
+          <button
+            type="button"
+            onClick={onOpenAiDigest}
+            title="AI 整理并生成今日邮件摘要"
+            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#007aff]/10 hover:bg-[#007aff]/18 text-[#007aff] dark:text-sky-300 text-xs font-medium transition cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>AI 摘要</span>
           </button>
         )}
 

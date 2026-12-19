@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod auth;
 pub mod commands;
 pub mod db;
@@ -169,6 +170,12 @@ pub fn run() {
             commands::window_set_theme,
             commands::app_prepare_relaunch,
             commands::app_open_external_url,
+            commands::ai_provider_save,
+            commands::ai_provider_delete_key,
+            commands::ai_set_active_provider,
+            commands::ai_test_connection,
+            commands::ai_digest_messages,
+            commands::ai_compose_draft,
         ])
         .run(tauri::generate_context!())
         .expect("error while running openMail application");

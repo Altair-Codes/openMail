@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { TitleBar } from './components/layout/TitleBar';
 import { MessageListPane } from './components/list/MessageListPane';
 import { AccountWizardModal } from './components/modals/AccountWizardModal';
+import { AiDigestModal } from './components/modals/AiDigestModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { MessageReaderPane } from './components/reader/MessageReaderPane';
 import { AccountSidebar } from './components/sidebar/AccountSidebar';
@@ -27,7 +28,9 @@ export default function App() {
   const [dragSidebarWidth, setDragSidebarWidth] = useState<number | null>(null);
   const [dragListWidth, setDragListWidth] = useState<number | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [aiDigestOpen, setAiDigestOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'accounts' | 'ai' | 'oauth'>('general');
   const [settingsTargetAcc, setSettingsTargetAcc] = useState<AccountSummary | null>(null);
   const [settingsAutoTest, setSettingsAutoTest] = useState(false);
 
@@ -184,10 +187,12 @@ export default function App() {
         <TitleBar
           onOpenSettings={() => {
             setSettingsTargetAcc(null);
+            setSettingsInitialTab('general');
             setSettingsAutoTest(false);
             setSettingsOpen(true);
           }}
           onOpenAddAccount={() => setWizardOpen(true)}
+          onOpenAiDigest={() => setAiDigestOpen(true)}
         />
 
         {!hasAccounts ? (
@@ -200,6 +205,7 @@ export default function App() {
             <MessageListPane
               width={effectiveListWidth}
               onOpenAccountSettings={openAccountSettings}
+              onOpenAiDigest={() => setAiDigestOpen(true)}
             />
 
             {/* Splitter 2 (zero-width layout footprint) */}
@@ -234,9 +240,22 @@ export default function App() {
       )}
 
       <AccountWizardModal open={wizardOpen} onClose={() => setWizardOpen(false)} />
+      <AiDigestModal
+        open={aiDigestOpen}
+        onClose={() => setAiDigestOpen(false)}
+        onOpenMessage={(msgId) => void selectMessage(msgId)}
+        onOpenAiSettings={() => {
+          setAiDigestOpen(false);
+          setSettingsTargetAcc(null);
+          setSettingsInitialTab('ai');
+          setSettingsAutoTest(false);
+          setSettingsOpen(true);
+        }}
+      />
       <SettingsModal
         open={settingsOpen}
         initialAccount={settingsTargetAcc}
+        initialTab={settingsInitialTab}
         autoRunTest={settingsAutoTest}
         onClose={() => {
           setSettingsOpen(false);

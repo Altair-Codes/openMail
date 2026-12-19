@@ -5,6 +5,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tracing::warn;
 
+use crate::ai::{
+    generate_ai_compose, generate_mail_digest, mask_api_key, normalize_chat_completions_url,
+    test_ai_provider,
+};
 use crate::auth::oauth_gmail::run_gmail_loopback_pkce;
 use crate::db::repo::NewAccountRecord;
 use crate::db::search::search_messages_fts;
@@ -17,9 +21,10 @@ use crate::mail::proxy_dial::{
 };
 use crate::mail::smtp_router::OutboxRouter;
 use crate::models::{
-    AccountSummary, AppPasswordAccountInput, AppSettings, BulkDeleteMessagesInput, FolderSummary,
-    HealthReport, MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary, OutboxItem,
-    PagedMessages, SendEmailInput, UpdateAccountInput,
+    AccountSummary, AiComposeDraft, AiComposeInput, AiDigestInput, AiDigestReport,
+    AiProviderConfig, AiTestResult, AppPasswordAccountInput, AppSettings, BulkDeleteMessagesInput,
+    FolderSummary, HealthReport, MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary,
+    OutboxItem, PagedMessages, SaveAiProviderInput, SendEmailInput, UpdateAccountInput,
 };
 use crate::platform::window::open_compose_window;
 use crate::security::file_crypto::FileCrypto;
@@ -56,6 +61,18 @@ pub async fn settings_get(state: State<'_, AppState>) -> AppResult<AppSettings> 
         );
     }
     settings.vault_pin_configured = state.vault.load_vault_pin()?.is_some();
+    for provider in &mut settings.ai_providers {
+        match state.vault.load_ai_api_key(&provider.id)? {
+            Some(key) if !key.trim().is_empty() => {
+                provider.api_key_configured = true;
+                provider.api_key_preview = Some(mask_api_key(key.as_str()));
+            }
+            _ => {
+                provider.api_key_configured = false;
+                provider.api_key_preview = None;
+            }
+        }
+    }
     Ok(settings)
 }
 
@@ -692,4 +709,181 @@ pub async fn app_open_external_url(app: AppHandle, url: String) -> AppResult<()>
     app.opener()
         .open_url(parsed.as_str(), None::<&str>)
         .map_err(|e| AppError::Internal(format!("调起系统浏览器失败: {e}")))
+}
+
+#[tauri::command]
+pub async fn ai_provider_save(
+    state: State<'_, AppState>,
+    payload: SaveAiProviderInput,
+) -> AppResult<AppSettings> {
+    let clean_id = payload.id.trim().to_string();
+    let clean_name = payload.name.trim().to_string();
+    let clean_base_url = payload.base_url.trim().trim_end_matches('/').to_string();
+    let clean_model = payload.model.trim().to_string();
+    if clean_id.is_empty() || clean_name.is_empty() {
+        return Err(AppError::InvalidInput("AI 厂商标识与名称不能为空".to_string()));
+    }
+    if clean_model.is_empty() {
+        return Err(AppError::InvalidInput("AI 模型名称不能为空".to_string()));
+    }
+    let _ = normalize_chat_completions_url(&clean_base_url)?;
+
+    let clean_proxy = payload
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    if let Some(raw_key) = payload.api_key.as_deref() {
+        let trimmed = raw_key.trim();
+        if !trimmed.is_empty() {
+            state.vault.save_ai_api_key(&clean_id, trimmed)?;
+        }
+    }
+
+    let mut settings = state.db.load_app_settings()?;
+    let config = AiProviderConfig {
+        id: clean_id.clone(),
+        name: clean_name,
+        base_url: clean_base_url,
+        model: clean_model,
+        proxy_url: clean_proxy,
+        api_key_configured: false,
+        api_key_preview: None,
+    };
+
+    if let Some(existing) = settings.ai_providers.iter_mut().find(|p| p.id == clean_id) {
+        *existing = config;
+    } else {
+        settings.ai_providers.push(config);
+    }
+
+    if payload.set_active || settings.active_ai_provider_id.is_none() {
+        settings.active_ai_provider_id = Some(clean_id);
+    }
+
+    state.db.save_app_settings(&settings)?;
+    settings_get(state).await
+}
+
+#[tauri::command]
+pub async fn ai_provider_delete_key(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> AppResult<AppSettings> {
+    let clean_id = provider_id.trim();
+    state.vault.delete_ai_api_key(clean_id)?;
+    let mut settings = state.db.load_app_settings()?;
+    if settings.active_ai_provider_id.as_deref() == Some(clean_id) {
+        settings.active_ai_provider_id = None;
+    }
+    state.db.save_app_settings(&settings)?;
+    settings_get(state).await
+}
+
+#[tauri::command]
+pub async fn ai_set_active_provider(
+    state: State<'_, AppState>,
+    provider_id: Option<String>,
+) -> AppResult<AppSettings> {
+    let mut settings = state.db.load_app_settings()?;
+    settings.active_ai_provider_id = provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    state.db.save_app_settings(&settings)?;
+    settings_get(state).await
+}
+
+#[tauri::command]
+pub async fn ai_test_connection(
+    state: State<'_, AppState>,
+    payload: SaveAiProviderInput,
+) -> AppResult<AiTestResult> {
+    let clean_id = payload.id.trim().to_string();
+    let provider = AiProviderConfig {
+        id: clean_id.clone(),
+        name: payload.name.trim().to_string(),
+        base_url: payload.base_url.trim().trim_end_matches('/').to_string(),
+        model: payload.model.trim().to_string(),
+        proxy_url: payload
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        api_key_configured: true,
+        api_key_preview: None,
+    };
+
+    let inline_key = payload
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let api_key = match inline_key {
+        Some(k) => k,
+        None => state
+            .vault
+            .load_ai_api_key(&clean_id)?
+            .map(|z| z.as_str().to_string())
+            .ok_or_else(|| AppError::InvalidInput("请先输入 API Key".to_string()))?,
+    };
+
+    test_ai_provider(&provider, &api_key).await
+}
+
+#[tauri::command]
+pub async fn ai_digest_messages(
+    state: State<'_, AppState>,
+    payload: AiDigestInput,
+) -> AppResult<AiDigestReport> {
+    let settings = state.db.load_app_settings()?;
+    let target_id = payload
+        .provider_id
+        .as_deref()
+        .or(settings.active_ai_provider_id.as_deref());
+    let provider_opt = target_id.and_then(|id| settings.ai_providers.iter().find(|p| p.id == id));
+
+    generate_mail_digest(&state.db, state.vault.as_ref(), &payload, provider_opt).await
+}
+
+#[tauri::command]
+pub async fn ai_compose_draft(
+    state: State<'_, AppState>,
+    payload: AiComposeInput,
+) -> AppResult<AiComposeDraft> {
+    let settings = state.db.load_app_settings()?;
+    let target_id = payload
+        .provider_id
+        .as_deref()
+        .or(settings.active_ai_provider_id.as_deref())
+        .ok_or_else(|| AppError::InvalidInput("请先在「设置 → AI 助手」配置并启用一个 AI 厂商".to_string()))?;
+
+    let provider = settings
+        .ai_providers
+        .iter()
+        .find(|p| p.id == target_id)
+        .ok_or_else(|| AppError::NotFound("未找到指定的 AI 厂商配置".to_string()))?;
+
+    let api_key = state
+        .vault
+        .load_ai_api_key(&provider.id)?
+        .ok_or_else(|| AppError::InvalidInput(format!("厂商「{}」尚未存入 API Key", provider.name)))?;
+
+    let reply_context = if let Some(reply_id) = payload.reply_to_id.as_deref() {
+        state
+            .db
+            .get_message_detail(reply_id, Some(&state.file_crypto))
+            .ok()
+            .map(|d| format!("发件人: {}\n主题: {}\n正文: {}", d.sender_email, d.subject, d.body_text))
+    } else {
+        None
+    };
+
+    generate_ai_compose(provider, api_key.as_str(), &payload, reply_context.as_deref()).await
 }

@@ -3,16 +3,20 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   CheckCircle2,
+  Loader2,
   Paperclip,
+  RotateCcw,
   Send,
   Shield,
   Sparkles,
   X,
 } from 'lucide-react';
+import { AI_COMPOSE_TONES } from '../../data/aiPresets';
 import { isTauriEnvironment, mailApi } from '../../services/mailApi';
 import { applyThemeClass } from '../../stores/useMailStore';
 import type {
   AccountSummary,
+  AiComposeTone,
   AppSettings,
   ComposeAttachmentInput,
 } from '../../types/mail';
@@ -52,11 +56,29 @@ export function ComposeWindow() {
   const [sending, setSending] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
+  // AI Compose assistant states
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiProviderId, setAiProviderId] = useState<string>('');
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [aiTone, setAiTone] = useState<AiComposeTone>('formal');
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [prevDraftBeforeAi, setPrevDraftBeforeAi] = useState<{
+    subject: string;
+    body: string;
+  } | null>(null);
+
   useEffect(() => {
     void (async () => {
       const s = await mailApi.getSettings();
       applyThemeClass(s.theme);
       setSettings(s);
+      const configuredAi = s.aiProviders.filter((p) => p.apiKeyConfigured);
+      const preferredAi =
+        configuredAi.find((p) => p.id === s.activeAiProviderId) ?? configuredAi[0] ?? null;
+      if (preferredAi) {
+        setAiProviderId(preferredAi.id);
+      }
 
       const list = await mailApi.accountsList(s.demoMode);
       setAccounts(list);
@@ -179,6 +201,53 @@ export function ComposeWindow() {
     setAttachments((prev) => [...prev, ...next]);
   };
 
+  const configuredAiProviders = useMemo(
+    () => (settings?.aiProviders ?? []).filter((p) => p.apiKeyConfigured),
+    [settings?.aiProviders],
+  );
+
+  const activeAiProvider = useMemo(
+    () =>
+      configuredAiProviders.find((p) => p.id === aiProviderId) ??
+      configuredAiProviders.find((p) => p.id === settings?.activeAiProviderId) ??
+      configuredAiProviders[0] ??
+      null,
+    [configuredAiProviders, aiProviderId, settings?.activeAiProviderId],
+  );
+
+  const handleAiGenerate = async () => {
+    if (!activeAiProvider) return;
+    setAiError(null);
+    setAiGenerating(true);
+    try {
+      const draft = await mailApi.aiComposeDraft({
+        providerId: activeAiProvider.id,
+        prompt: aiPrompt.trim(),
+        tone: aiTone,
+        currentSubject: subject.trim() || null,
+        currentBody: body.trim() || null,
+        replyToId,
+        recipientHint: toRaw.trim() || null,
+      });
+      setPrevDraftBeforeAi({ subject, body });
+      setSubject(draft.subject);
+      setBody(draft.body);
+      setStatusBanner(`已由 ${draft.providerName} (${draft.model}) 生成规范邮件内容`);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const handleUndoAi = () => {
+    if (!prevDraftBeforeAi) return;
+    setSubject(prevDraftBeforeAi.subject);
+    setBody(prevDraftBeforeAi.body);
+    setPrevDraftBeforeAi(null);
+    setStatusBanner('已撤销 AI 生成，恢复原有草稿');
+  };
+
   const handleSend = async () => {
     if (!selectedAccount || !settings) return;
     const to = splitRecipients(toRaw);
@@ -250,6 +319,34 @@ export function ComposeWindow() {
               onChange={(e) => handleAttachFiles(e.target.files)}
             />
           </label>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAiPanelOpen((v) => !v);
+              setAiError(null);
+            }}
+            aria-expanded={aiPanelOpen}
+            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+              aiPanelOpen
+                ? 'bg-[#007aff]/12 border-[#007aff]/35 text-[#007aff] dark:text-sky-300'
+                : 'border-black/10 dark:border-white/12 text-zinc-700 dark:text-zinc-200 hover:bg-black/5 dark:hover:bg-white/8'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#007aff]" />
+            <span>AI 帮写</span>
+          </button>
+
+          {prevDraftBeforeAi && (
+            <button
+              type="button"
+              onClick={handleUndoAi}
+              className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs text-zinc-600 dark:text-zinc-300 hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>撤销 AI 生成</span>
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
@@ -257,6 +354,101 @@ export function ComposeWindow() {
           <span>快捷键 Alt+1~9 快速切换发件账号与签名</span>
         </div>
       </header>
+
+      {/* AI Compose Assistant Panel */}
+      {aiPanelOpen && (
+        <div className="px-4 py-3 border-b border-[#007aff]/20 bg-[#007aff]/[0.04] dark:bg-[#007aff]/[0.09] space-y-2.5 text-xs">
+          {!activeAiProvider ? (
+            <div className="flex items-center justify-between gap-2 text-zinc-600 dark:text-zinc-300">
+              <span>
+                尚未配置 AI 厂商 API Key。请在主窗口「设置 → AI 助手」添加 DeepSeek、Kimi、智谱 GLM 或 MiniMax 等厂商后使用 AI 帮写。
+              </span>
+              <button
+                type="button"
+                onClick={() => setAiPanelOpen(false)}
+                className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+              >
+                收起
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <Sparkles className="w-3.5 h-3.5 text-[#007aff]" />
+                  <span className="font-medium text-zinc-800 dark:text-zinc-100">AI 邮件助手</span>
+                  {AI_COMPOSE_TONES.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setAiTone(t.id)}
+                      className={`px-2 py-0.5 rounded-full text-[11px] border transition cursor-pointer ${
+                        aiTone === t.id
+                          ? 'bg-[#007aff] text-white border-transparent'
+                          : 'bg-white dark:bg-zinc-900 border-black/10 dark:border-white/12 text-zinc-600 dark:text-zinc-300 hover:border-[#007aff]/50'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                <select
+                  aria-label="选择 AI 模型厂商"
+                  value={activeAiProvider.id}
+                  onChange={(e) => setAiProviderId(e.target.value)}
+                  className="h-7 px-2 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900 text-[11px]"
+                >
+                  {configuredAiProviders.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.model})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  aria-label="AI 写作主题与要求"
+                  value={aiPrompt}
+                  onChange={(e) => setAiPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleAiGenerate();
+                    }
+                  }}
+                  placeholder={
+                    aiTone === 'polish'
+                      ? '可选：补充润色要求，如“更礼貌一些、突出截止日期”'
+                      : '输入想写的主题或要点，例如：跟进下周三项目评审会议时间与议程...'
+                  }
+                  className="flex-1 h-8 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900 focus:outline-none focus:border-[#007aff]"
+                />
+                <button
+                  type="button"
+                  disabled={aiGenerating}
+                  onClick={() => void handleAiGenerate()}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#007aff] hover:bg-[#0066d6] disabled:opacity-50 text-white font-medium shrink-0 cursor-pointer"
+                >
+                  {aiGenerating ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {aiGenerating ? '生成中...' : prevDraftBeforeAi ? '重新生成' : '生成规范邮件'}
+                  </span>
+                </button>
+              </div>
+
+              {aiError && (
+                <div className="text-[11px] text-rose-600 dark:text-rose-400">{aiError}</div>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Sender Bar + Shortcut Chips */}
       <div className="px-4 py-2.5 border-b border-black/6 dark:border-white/8 bg-zinc-50/50 dark:bg-zinc-900/40 space-y-2">

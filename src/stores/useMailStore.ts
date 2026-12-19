@@ -144,6 +144,8 @@ export const useMailStore = create<MailState>((set, get) => ({
     vaultPinConfigured: false,
     autoLoadRemoteImages: false,
     defaultSendAccountId: null,
+    activeAiProviderId: null,
+    aiProviders: [],
     categoryOrder: ['primary', 'transactions', 'updates', 'promotions'],
   },
   accounts: [],

@@ -12,6 +12,7 @@ const KEYRING_SERVICE: &str = "openmail";
 const MASTER_KEY_ACCOUNT: &str = "__master_db_key__";
 const GMAIL_CLIENT_ACCOUNT: &str = "__gmail_oauth_client__";
 const VAULT_PIN_ACCOUNT: &str = "__vault_unlock_pin__";
+const AI_KEY_PREFIX: &str = "__ai_api_key__:";
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct AccountSecret {
@@ -70,6 +71,9 @@ pub trait VaultStore: Send + Sync {
     fn save_vault_pin(&self, record: &VaultPinRecord) -> AppResult<()>;
     fn load_vault_pin(&self) -> AppResult<Option<VaultPinRecord>>;
     fn delete_vault_pin(&self) -> AppResult<()>;
+    fn save_ai_api_key(&self, provider_id: &str, api_key: &str) -> AppResult<()>;
+    fn load_ai_api_key(&self, provider_id: &str) -> AppResult<Option<Zeroizing<String>>>;
+    fn delete_ai_api_key(&self, provider_id: &str) -> AppResult<()>;
 }
 
 pub struct KeyringVault;
@@ -214,6 +218,21 @@ impl VaultStore for KeyringVault {
         let key_name = self.credential_key_for_account(VAULT_PIN_ACCOUNT);
         self.raw_delete(&key_name)
     }
+
+    fn save_ai_api_key(&self, provider_id: &str, api_key: &str) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(&format!("{AI_KEY_PREFIX}{provider_id}"));
+        self.raw_set(&key_name, api_key.trim())
+    }
+
+    fn load_ai_api_key(&self, provider_id: &str) -> AppResult<Option<Zeroizing<String>>> {
+        let key_name = self.credential_key_for_account(&format!("{AI_KEY_PREFIX}{provider_id}"));
+        self.raw_get(&key_name)
+    }
+
+    fn delete_ai_api_key(&self, provider_id: &str) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(&format!("{AI_KEY_PREFIX}{provider_id}"));
+        self.raw_delete(&key_name)
+    }
 }
 
 /// Deterministic in-memory vault for automated unit/integration tests without touching OS Keychain
@@ -308,6 +327,26 @@ impl VaultStore for MemoryVault {
 
     fn delete_vault_pin(&self) -> AppResult<()> {
         let key_name = self.credential_key_for_account(VAULT_PIN_ACCOUNT);
+        let mut guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        guard.remove(&key_name);
+        Ok(())
+    }
+
+    fn save_ai_api_key(&self, provider_id: &str, api_key: &str) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(&format!("{AI_KEY_PREFIX}{provider_id}"));
+        let mut guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        guard.insert(key_name, api_key.trim().to_string());
+        Ok(())
+    }
+
+    fn load_ai_api_key(&self, provider_id: &str) -> AppResult<Option<Zeroizing<String>>> {
+        let key_name = self.credential_key_for_account(&format!("{AI_KEY_PREFIX}{provider_id}"));
+        let guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(guard.get(&key_name).map(|v| Zeroizing::new(v.clone())))
+    }
+
+    fn delete_ai_api_key(&self, provider_id: &str) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(&format!("{AI_KEY_PREFIX}{provider_id}"));
         let mut guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
         guard.remove(&key_name);
         Ok(())

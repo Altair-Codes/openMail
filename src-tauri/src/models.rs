@@ -256,6 +256,119 @@ pub fn default_category_order() -> Vec<String> {
     ]
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AiProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub proxy_url: Option<String>,
+    pub api_key_configured: bool,
+    pub api_key_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAiProviderInput {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub proxy_url: Option<String>,
+    pub api_key: Option<String>,
+    pub set_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub model: String,
+    pub reply_preview: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDigestInput {
+    pub range: String,
+    pub account_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub use_ai: bool,
+    pub apply_reclassify: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDigestHighlight {
+    pub message_id: String,
+    pub sender: String,
+    pub subject: String,
+    pub category: String,
+    pub received_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDigestActionItem {
+    pub message_id: Option<String>,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDigestCategoryCard {
+    pub category: String,
+    pub label: String,
+    pub count: usize,
+    pub unread_count: usize,
+    pub sender_count: usize,
+    pub top_senders: Vec<String>,
+    pub summary: String,
+    pub highlights: Vec<AiDigestHighlight>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiDigestReport {
+    pub range_label: String,
+    pub total_count: usize,
+    pub unread_count: usize,
+    pub sender_count: usize,
+    pub generated_at: i64,
+    pub used_ai: bool,
+    pub provider_name: Option<String>,
+    pub model: Option<String>,
+    pub overview: String,
+    pub action_items: Vec<AiDigestActionItem>,
+    pub categories: Vec<AiDigestCategoryCard>,
+    pub reclassified_count: usize,
+    pub ai_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiComposeInput {
+    pub provider_id: Option<String>,
+    pub prompt: String,
+    pub tone: String,
+    pub current_subject: Option<String>,
+    pub current_body: Option<String>,
+    pub reply_to_id: Option<String>,
+    pub recipient_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiComposeDraft {
+    pub subject: String,
+    pub body: String,
+    pub provider_name: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -270,6 +383,8 @@ pub struct AppSettings {
     pub vault_pin_configured: bool,
     pub auto_load_remote_images: bool,
     pub default_send_account_id: Option<String>,
+    pub active_ai_provider_id: Option<String>,
+    pub ai_providers: Vec<AiProviderConfig>,
     pub category_order: Vec<String>,
 }
 
@@ -287,6 +402,8 @@ impl Default for AppSettings {
             vault_pin_configured: false,
             auto_load_remote_images: false,
             default_send_account_id: None,
+            active_ai_provider_id: None,
+            ai_providers: Vec::new(),
             category_order: default_category_order(),
         }
     }

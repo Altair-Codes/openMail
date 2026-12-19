@@ -5,6 +5,7 @@ import { ComposeWindow } from '../components/compose/ComposeWindow';
 import { TitleBar } from '../components/layout/TitleBar';
 import { MessageListPane } from '../components/list/MessageListPane';
 import { AccountWizardModal } from '../components/modals/AccountWizardModal';
+import { AiDigestModal } from '../components/modals/AiDigestModal';
 import { SettingsModal } from '../components/modals/SettingsModal';
 import { MessageReaderPane } from '../components/reader/MessageReaderPane';
 import { AccountSidebar } from '../components/sidebar/AccountSidebar';
@@ -1022,5 +1023,251 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       const senderSelect = screen.getByLabelText('发件账号') as HTMLSelectElement;
       expect(senderSelect.value).toBe(second.id);
     });
+  });
+
+  it('configures AI providers (DeepSeek/MiniMax) in SettingsModal with masked key preview and connectivity test', async () => {
+    await useMailStore.getState().init();
+    const saveSpy = vi.spyOn(mailApi, 'aiProviderSave').mockImplementation(async (payload) => {
+      const cur = useMailStore.getState().settings;
+      return {
+        ...cur,
+        activeAiProviderId: payload.id,
+        aiProviders: [
+          {
+            id: payload.id,
+            name: payload.name,
+            baseUrl: payload.baseUrl,
+            model: payload.model,
+            proxyUrl: payload.proxyUrl,
+            apiKeyConfigured: true,
+            apiKeyPreview: 'sk-1••••9999',
+          },
+        ],
+      };
+    });
+    const testSpy = vi.spyOn(mailApi, 'aiTestConnection').mockResolvedValue({
+      ok: true,
+      latencyMs: 320,
+      model: 'MiniMax-M3.1-Flash',
+      replyPreview: '连接正常',
+    });
+
+    try {
+      render(<SettingsModal open initialAccount={null} initialTab="ai" onClose={() => {}} />);
+
+      expect(screen.getByText('AI 厂商预设 (6)')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /MiniMax/ }));
+
+      fireEvent.change(screen.getByPlaceholderText('粘贴 MiniMax API Key（sk-...）'), {
+        target: { value: 'sk-1234567890abcdef9999' },
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+      await waitFor(() => {
+        expect(screen.getByText(/连接成功 · MiniMax-M3\.1-Flash \(320ms\)/)).toBeInTheDocument();
+      });
+      expect(testSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 'minimax',
+          apiKey: 'sk-1234567890abcdef9999',
+        }),
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: '保存并设为默认' }));
+      await waitFor(() => {
+        expect(saveSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            id: 'minimax',
+            setActive: true,
+          }),
+        );
+        expect(useMailStore.getState().settings.activeAiProviderId).toBe('minimax');
+      });
+
+      // Raw key input must be cleared and replaced by masked preview placeholder
+      expect(
+        screen.getByPlaceholderText('已加密存储 (sk-1••••9999)，留空保持不变'),
+      ).toHaveValue('');
+    } finally {
+      saveSpy.mockRestore();
+      testSpy.mockRestore();
+    }
+  });
+
+  it('renders Apple Mail-style AI digest category cards and jumps to highlighted messages', async () => {
+    await useMailStore.getState().init();
+    useMailStore.setState((s) => ({
+      settings: {
+        ...s.settings,
+        activeAiProviderId: 'deepseek',
+        aiProviders: [
+          {
+            id: 'deepseek',
+            name: 'DeepSeek',
+            baseUrl: 'https://api.deepseek.com',
+            model: 'deepseek-chat',
+            proxyUrl: 'direct',
+            apiKeyConfigured: true,
+            apiKeyPreview: 'sk-a••••wxyz',
+          },
+        ],
+      },
+    }));
+
+    const digestSpy = vi.spyOn(mailApi, 'aiDigestMessages').mockImplementation(async (input) => ({
+      rangeLabel: '今日收件箱',
+      totalCount: 12,
+      unreadCount: 5,
+      senderCount: 4,
+      generatedAt: 1700000000,
+      usedAi: input.useAi,
+      providerName: input.useAi ? 'DeepSeek' : null,
+      model: input.useAi ? 'deepseek-chat' : null,
+      overview: input.useAi ? '今日重点集中在评审确认与订单收据。' : '今日共 12 封邮件。',
+      actionItems: input.useAi
+        ? [{ messageId: 'msg-101', title: '确认周三评审时间', detail: 'Linus 等待回复' }]
+        : [],
+      categories: [
+        {
+          category: 'primary',
+          label: '主要',
+          count: 2,
+          unreadCount: 1,
+          senderCount: 2,
+          topSenders: ['Linus'],
+          summary: '主要包含项目评审确认邮件。',
+          highlights: [
+            {
+              messageId: 'msg-101',
+              sender: 'Linus',
+              subject: 'Q4 架构评审纪要',
+              category: 'primary',
+              receivedAt: 1700000000,
+            },
+          ],
+        },
+        {
+          category: 'transactions',
+          label: '交易',
+          count: 3,
+          unreadCount: 1,
+          senderCount: 2,
+          topSenders: ['Steam'],
+          summary: '来自 Steam 的收据通知。',
+          highlights: [],
+        },
+        {
+          category: 'updates',
+          label: '更新',
+          count: 4,
+          unreadCount: 2,
+          senderCount: 2,
+          topSenders: ['GitHub'],
+          summary: '来自 GitHub 的构建提醒。',
+          highlights: [],
+        },
+        {
+          category: 'promotions',
+          label: '推广',
+          count: 3,
+          unreadCount: 1,
+          senderCount: 2,
+          topSenders: ['Google Gemini'],
+          summary: '来自 Google Gemini 的活动邮件。',
+          highlights: [],
+        },
+      ],
+      reclassifiedCount: 0,
+      aiError: null,
+    }));
+
+    const onOpenMessage = vi.fn();
+    const onClose = vi.fn();
+
+    try {
+      render(
+        <AiDigestModal
+          open
+          onClose={onClose}
+          onOpenMessage={onOpenMessage}
+          onOpenAiSettings={() => {}}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('主要')).toBeInTheDocument();
+        expect(screen.getByText('交易')).toBeInTheDocument();
+        expect(screen.getByText('更新')).toBeInTheDocument();
+        expect(screen.getByText('推广')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'AI 生成摘要' }));
+      await waitFor(() => {
+        expect(screen.getByText('今日重点集中在评审确认与订单收据。')).toBeInTheDocument();
+        expect(screen.getByText('确认周三评审时间')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByText('Q4 架构评审纪要'));
+      expect(onOpenMessage).toHaveBeenCalledWith('msg-101');
+      expect(onClose).toHaveBeenCalled();
+    } finally {
+      digestSpy.mockRestore();
+    }
+  });
+
+  it('generates formatted email draft via AI compose panel and supports undo in ComposeWindow', async () => {
+    const getSettingsSpy = vi.spyOn(mailApi, 'getSettings').mockResolvedValue({
+      ...useMailStore.getState().settings,
+      demoMode: true,
+      activeAiProviderId: 'kimi',
+      aiProviders: [
+        {
+          id: 'kimi',
+          name: 'Kimi (Moonshot)',
+          baseUrl: 'https://api.moonshot.cn/v1',
+          model: 'kimi-k2.5',
+          proxyUrl: 'direct',
+          apiKeyConfigured: true,
+          apiKeyPreview: 'sk-k••••1234',
+        },
+      ],
+    });
+    const composeSpy = vi.spyOn(mailApi, 'aiComposeDraft').mockResolvedValue({
+      subject: '关于下周三项目评审会议的确认',
+      body: '您好，\n\n跟进一下下周三的项目评审会议时间与议程。\n\n祝好！',
+      providerName: 'Kimi (Moonshot)',
+      model: 'kimi-k2.5',
+    });
+
+    try {
+      render(<ComposeWindow />);
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'AI 帮写' })).toBeInTheDocument();
+      });
+
+      const subjInput = screen.getByPlaceholderText('输入邮件主题...') as HTMLInputElement;
+      const bodyInput = screen.getByPlaceholderText('在这里输入正文内容...') as HTMLTextAreaElement;
+      fireEvent.change(subjInput, { target: { value: '旧主题' } });
+      fireEvent.change(bodyInput, { target: { value: '旧草稿' } });
+
+      fireEvent.click(screen.getByRole('button', { name: 'AI 帮写' }));
+      fireEvent.change(screen.getByLabelText('AI 写作主题与要求'), {
+        target: { value: '确认下周三评审时间' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: '生成规范邮件' }));
+
+      await waitFor(() => {
+        expect(subjInput.value).toBe('关于下周三项目评审会议的确认');
+        expect(bodyInput.value).toContain('跟进一下下周三的项目评审会议时间与议程');
+      });
+
+      // Undo restores exact prior subject & body
+      fireEvent.click(screen.getByRole('button', { name: '撤销 AI 生成' }));
+      expect(subjInput.value).toBe('旧主题');
+      expect(bodyInput.value).toBe('旧草稿');
+    } finally {
+      getSettingsSpy.mockRestore();
+      composeSpy.mockRestore();
+    }
   });
 });

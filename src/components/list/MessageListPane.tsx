@@ -31,6 +31,7 @@ interface MessageListPaneProps {
     account: AccountSummary,
     opts?: { autoRunTest?: boolean },
   ) => void;
+  onOpenAiDigest?: () => void;
 }
 
 const FOLDER_TITLES: Record<FolderRole, string> = {
@@ -96,6 +97,7 @@ function formatRelativeTime(unixSec: number): string {
 export function MessageListPane({
   width,
   onOpenAccountSettings,
+  onOpenAiDigest,
 }: MessageListPaneProps) {
   const {
     settings,
@@ -307,6 +309,17 @@ export function MessageListPane({
             </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenAiDigest && (
+              <button
+                type="button"
+                onClick={onOpenAiDigest}
+                title="AI 摘要与分类整理"
+                className="flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border border-[#007aff]/30 bg-[#007aff]/8 text-[#007aff] dark:text-sky-300 hover:bg-[#007aff]/15 transition cursor-pointer"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>AI 摘要</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={toggleSelectionMode}

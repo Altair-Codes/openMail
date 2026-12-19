@@ -2,6 +2,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AccountSummary,
+  AiComposeDraft,
+  AiComposeInput,
+  AiDigestInput,
+  AiDigestReport,
+  AiTestResult,
   AppPasswordAccountInput,
   AppSettings,
   AuthStatusEventPayload,
@@ -18,6 +23,7 @@ import type {
   OutboxDeliveryEventPayload,
   OutboxItem,
   PagedMessages,
+  SaveAiProviderInput,
   SendEmailInput,
   UpdateAccountInput,
 } from '../types/mail';
@@ -53,6 +59,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   vaultPinConfigured: false,
   autoLoadRemoteImages: false,
   defaultSendAccountId: null,
+  activeAiProviderId: null,
+  aiProviders: [],
   categoryOrder: [...DEFAULT_CATEGORY_ORDER],
 };
 
@@ -808,6 +816,48 @@ export const mailApi = {
       handlers.onAccountsReordered?.(e.payload),
     );
     return [u1, u2, u3, u4];
+  },
+
+  async aiProviderSave(payload: SaveAiProviderInput): Promise<AppSettings> {
+    if (!isTauriEnvironment()) {
+      throw new Error('请在桌面客户端中使用 AI 功能');
+    }
+    return invoke<AppSettings>('ai_provider_save', { payload });
+  },
+
+  async aiProviderDeleteKey(providerId: string): Promise<AppSettings> {
+    if (!isTauriEnvironment()) {
+      throw new Error('请在桌面客户端中使用 AI 功能');
+    }
+    return invoke<AppSettings>('ai_provider_delete_key', { providerId });
+  },
+
+  async aiSetActiveProvider(providerId: string | null): Promise<AppSettings> {
+    if (!isTauriEnvironment()) {
+      throw new Error('请在桌面客户端中使用 AI 功能');
+    }
+    return invoke<AppSettings>('ai_set_active_provider', { providerId });
+  },
+
+  async aiTestConnection(payload: SaveAiProviderInput): Promise<AiTestResult> {
+    if (!isTauriEnvironment()) {
+      throw new Error('请在桌面客户端中使用 AI 功能');
+    }
+    return invoke<AiTestResult>('ai_test_connection', { payload });
+  },
+
+  async aiDigestMessages(payload: AiDigestInput): Promise<AiDigestReport> {
+    if (!isTauriEnvironment()) {
+      throw new Error('请在桌面客户端中使用 AI 功能');
+    }
+    return invoke<AiDigestReport>('ai_digest_messages', { payload });
+  },
+
+  async aiComposeDraft(payload: AiComposeInput): Promise<AiComposeDraft> {
+    if (!isTauriEnvironment()) {
+      throw new Error('请在桌面客户端中使用 AI 功能');
+    }
+    return invoke<AiComposeDraft>('ai_compose_draft', { payload });
   },
 
   resetDemoSandbox() {

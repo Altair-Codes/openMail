@@ -906,6 +906,75 @@ impl Database {
         })
     }
 
+    pub fn list_recent_inbox_messages(
+        &self,
+        account_id: Option<&str>,
+        since_ts: Option<i64>,
+        limit: usize,
+    ) -> AppResult<Vec<MessageSummary>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT
+              id, account_id, folder_role, uid, message_id, thread_id,
+              category, sender_name, sender_email, recipients_json,
+              subject, COALESCE(snippet, ''), received_at,
+              is_unread, is_flagged, has_attachments
+            FROM messages
+            WHERE (?1 IS NULL OR account_id = ?1)
+              AND folder_role = 'inbox'
+              AND (?2 IS NULL OR received_at >= ?2)
+            ORDER BY received_at DESC, uid DESC
+            LIMIT ?3
+            ",
+        )?;
+
+        let rows = stmt.query_map(
+            params![account_id, since_ts, limit as i64],
+            |r| {
+                let recipients_json: String = r.get(9)?;
+                let recipients: Vec<EmailParticipant> =
+                    serde_json::from_str(&recipients_json).unwrap_or_default();
+                Ok(MessageSummary {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    folder_role: r.get(2)?,
+                    uid: r.get(3)?,
+                    message_id: r.get(4)?,
+                    thread_id: r.get(5)?,
+                    category: r.get(6)?,
+                    sender_name: r.get(7)?,
+                    sender_email: r.get(8)?,
+                    recipients,
+                    subject: r.get(10)?,
+                    snippet: r.get(11)?,
+                    received_at: r.get(12)?,
+                    is_unread: r.get::<_, i64>(13)? != 0,
+                    is_flagged: r.get::<_, i64>(14)? != 0,
+                    has_attachments: r.get::<_, i64>(15)? != 0,
+                })
+            },
+        )?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn update_message_category(&self, message_id: &str, category: &str) -> AppResult<()> {
+        if !matches!(category, "primary" | "transactions" | "updates" | "promotions") {
+            return Err(AppError::InvalidInput(format!("不支持的邮件分类: {category}")));
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE messages SET category = ?1 WHERE id = ?2",
+            params![category, message_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_message_detail(
         &self,
         id: &str,

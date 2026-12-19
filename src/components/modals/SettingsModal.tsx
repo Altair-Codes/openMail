@@ -19,19 +19,30 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
+import { AI_PROVIDER_PRESETS } from '../../data/aiPresets';
 import { PROVIDER_PRESETS } from '../../data/demoSeed';
 import { mailApi } from '../../services/mailApi';
 import { useMailStore } from '../../stores/useMailStore';
-import type { AccountSummary, HealthReport, MailProvider } from '../../types/mail';
+import type {
+  AccountSummary,
+  AiProviderId,
+  AiTestResult,
+  HealthReport,
+  MailProvider,
+} from '../../types/mail';
 import { openExternalUrl, parseAccountDiagnosis } from '../../utils/accountDiagnostics';
 import { AccountColorPicker } from '../common/AccountColorPicker';
+
+type SettingsTab = 'general' | 'accounts' | 'ai' | 'oauth';
 
 interface SettingsModalProps {
   open: boolean;
   initialAccount: AccountSummary | null;
+  initialTab?: SettingsTab;
   autoRunTest?: boolean;
   onClose: () => void;
   onOpenAddAccount?: () => void;
@@ -40,6 +51,7 @@ interface SettingsModalProps {
 export function SettingsModal({
   open,
   initialAccount,
+  initialTab,
   autoRunTest = false,
   onClose,
   onOpenAddAccount,
@@ -63,8 +75,8 @@ export function SettingsModal({
     installAvailableUpdate,
   } = useMailStore();
 
-  const [tab, setTab] = useState<'general' | 'accounts' | 'oauth'>(
-    initialAccount ? 'accounts' : 'general',
+  const [tab, setTab] = useState<SettingsTab>(
+    initialAccount ? 'accounts' : initialTab ?? 'general',
   );
   const [selectedAccId, setSelectedAccId] = useState<string>(
     initialAccount?.id ?? accounts[0]?.id ?? '',
@@ -97,6 +109,21 @@ export function SettingsModal({
   const [gmailClientId, setGmailClientId] = useState('');
   const [gmailClientSecret, setGmailClientSecret] = useState('');
   const [detectedSystemProxy, setDetectedSystemProxy] = useState<string | null>(null);
+
+  // AI provider management states
+  const [selectedAiId, setSelectedAiId] = useState<AiProviderId>('deepseek');
+  const [aiApiKeyInput, setAiApiKeyInput] = useState('');
+  const [showAiApiKey, setShowAiApiKey] = useState(false);
+  const [aiBaseUrlInput, setAiBaseUrlInput] = useState(AI_PROVIDER_PRESETS[0].defaultBaseUrl);
+  const [aiModelInput, setAiModelInput] = useState(AI_PROVIDER_PRESETS[0].defaultModel);
+  const [aiProxyInput, setAiProxyInput] = useState(
+    AI_PROVIDER_PRESETS[0].recommendDirect ? 'direct' : '',
+  );
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<AiTestResult | null>(null);
+  const [aiErrorMsg, setAiErrorMsg] = useState<string | null>(null);
+  const loadedAiKeyRef = useRef<string | null>(null);
 
   // Vault PIN / password unlock states for viewing stored app passwords
   const [unlockPanelOpen, setUnlockPanelOpen] = useState(false);
@@ -202,6 +229,9 @@ export function SettingsModal({
     if (!open) {
       loadedFormKeyRef.current = null;
       autoTestedKeyRef.current = null;
+      loadedAiKeyRef.current = null;
+      setAiTestResult(null);
+      setAiErrorMsg(null);
       resetRevealState();
       resetPinMgrState();
       return;
@@ -210,9 +240,26 @@ export function SettingsModal({
       setTab('accounts');
       setSelectedAccId(initialAccount.id);
     } else {
-      setTab('general');
+      setTab(initialTab ?? 'general');
     }
-  }, [open, initialAccount, resetRevealState, resetPinMgrState]);
+  }, [open, initialAccount, initialTab, resetRevealState, resetPinMgrState]);
+
+  useEffect(() => {
+    if (!open) return;
+    const preset =
+      AI_PROVIDER_PRESETS.find((p) => p.id === selectedAiId) ?? AI_PROVIDER_PRESETS[0];
+    const key = `${open}:ai:${preset.id}`;
+    if (loadedAiKeyRef.current === key) return;
+    loadedAiKeyRef.current = key;
+    const saved = settings.aiProviders.find((p) => p.id === preset.id);
+    setAiApiKeyInput('');
+    setShowAiApiKey(false);
+    setAiBaseUrlInput(saved?.baseUrl || preset.defaultBaseUrl);
+    setAiModelInput(saved?.model || preset.defaultModel);
+    setAiProxyInput(saved ? saved.proxyUrl ?? '' : preset.recommendDirect ? 'direct' : '');
+    setAiTestResult(null);
+    setAiErrorMsg(null);
+  }, [open, selectedAiId, settings.aiProviders]);
 
   useEffect(() => {
     if (!open) return;
@@ -434,6 +481,92 @@ export function SettingsModal({
     setGmailClientId('');
     setGmailClientSecret('');
     showToast('Gmail OAuth2 Client 凭据已安全存入系统密钥库');
+  };
+
+  const selectedAiPreset =
+    AI_PROVIDER_PRESETS.find((p) => p.id === selectedAiId) ?? AI_PROVIDER_PRESETS[0];
+  const savedAiConfig = settings.aiProviders.find((p) => p.id === selectedAiPreset.id) ?? null;
+
+  const handleSaveAiProvider = async (forceActive?: boolean) => {
+    setAiErrorMsg(null);
+    setAiSaving(true);
+    try {
+      const updated = await mailApi.aiProviderSave({
+        id: selectedAiPreset.id,
+        name: selectedAiPreset.name,
+        baseUrl: aiBaseUrlInput.trim(),
+        model: aiModelInput.trim(),
+        proxyUrl: aiProxyInput.trim() || null,
+        apiKey: aiApiKeyInput.trim() || null,
+        setActive: Boolean(forceActive),
+      });
+      useMailStore.setState({ settings: updated });
+      setAiApiKeyInput('');
+      setShowAiApiKey(false);
+      showToast(`已保存 ${selectedAiPreset.name} 配置${aiApiKeyInput.trim() ? '（API Key 已加密存入钥匙串）' : ''}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAiErrorMsg(msg);
+      showToast(msg);
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleTestAiProvider = async () => {
+    setAiErrorMsg(null);
+    setAiTestResult(null);
+    setAiTesting(true);
+    try {
+      const res = await mailApi.aiTestConnection({
+        id: selectedAiPreset.id,
+        name: selectedAiPreset.name,
+        baseUrl: aiBaseUrlInput.trim(),
+        model: aiModelInput.trim(),
+        proxyUrl: aiProxyInput.trim() || null,
+        apiKey: aiApiKeyInput.trim() || null,
+        setActive: false,
+      });
+      setAiTestResult(res);
+      showToast(`${selectedAiPreset.name} 连接正常 (${res.latencyMs}ms)`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAiErrorMsg(msg);
+    } finally {
+      setAiTesting(false);
+    }
+  };
+
+  const handleSetActiveAiProvider = async (providerId: string | null) => {
+    setAiErrorMsg(null);
+    try {
+      const updated = await mailApi.aiSetActiveProvider(providerId);
+      useMailStore.setState({ settings: updated });
+      showToast(
+        providerId
+          ? `已将 ${selectedAiPreset.name} 设为默认 AI 助手`
+          : '已取消默认 AI 助手',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAiErrorMsg(msg);
+      showToast(msg);
+    }
+  };
+
+  const handleDeleteAiKey = async () => {
+    setAiErrorMsg(null);
+    try {
+      const updated = await mailApi.aiProviderDeleteKey(selectedAiPreset.id);
+      useMailStore.setState({ settings: updated });
+      setAiApiKeyInput('');
+      setAiTestResult(null);
+      showToast(`已清除 ${selectedAiPreset.name} 的 API Key`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAiErrorMsg(msg);
+      showToast(msg);
+    }
   };
 
   const handleUnlockReveal = async () => {
@@ -1218,6 +1351,7 @@ export function SettingsModal({
               {[
                 { id: 'general', label: '外观与沙盒' },
                 { id: 'accounts', label: `账号管理 (${accounts.length})` },
+                { id: 'ai', label: 'AI 助手' },
                 { id: 'oauth', label: 'Gmail OAuth2' },
               ].map((t) => (
                 <button
@@ -1702,6 +1836,310 @@ export function SettingsModal({
               </div>
             </div>
           ))}
+
+        {tab === 'ai' && (
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            {/* Left AI vendor rail */}
+            <div className="w-56 shrink-0 border-r border-black/8 dark:border-white/10 bg-zinc-50/75 dark:bg-zinc-950/40 flex flex-col">
+              <div className="px-3 py-2.5 border-b border-black/6 dark:border-white/8 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 shrink-0">
+                AI 厂商预设 ({AI_PROVIDER_PRESETS.length})
+              </div>
+              <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-2 space-y-1">
+                {AI_PROVIDER_PRESETS.map((preset) => {
+                  const cfg = settings.aiProviders.find((p) => p.id === preset.id);
+                  const isActive = settings.activeAiProviderId === preset.id;
+                  const selected = preset.id === selectedAiPreset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setSelectedAiId(preset.id)}
+                      className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition cursor-pointer ${
+                        selected
+                          ? 'bg-[#007aff]/12 dark:bg-[#007aff]/20 text-zinc-900 dark:text-white ring-1 ring-[#007aff]/35'
+                          : 'hover:bg-black/5 dark:hover:bg-white/6 text-zinc-700 dark:text-zinc-200'
+                      }`}
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: preset.badgeColor }}
+                      />
+                      <span className="flex-1 min-w-0">
+                        <span className="flex items-center gap-1.5">
+                          <span className="font-medium truncate">{preset.shortName}</span>
+                          {isActive && (
+                            <span className="px-1 py-0.2 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[9.5px] font-medium shrink-0">
+                              默认
+                            </span>
+                          )}
+                        </span>
+                        <span className="block text-[10.5px] text-zinc-500 dark:text-zinc-400 truncate">
+                          {cfg?.model || preset.defaultModel}
+                        </span>
+                      </span>
+                      <span
+                        title={cfg?.apiKeyConfigured ? '已配置 API Key' : '未配置'}
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          cfg?.apiKeyConfigured ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-600'
+                        }`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="p-2.5 border-t border-black/6 dark:border-white/8 text-[10.5px] text-zinc-500 dark:text-zinc-400 leading-relaxed shrink-0">
+                API Key 仅加密存于系统钥匙串（Keyring / DPAPI），绝不明文写入数据库。
+              </div>
+            </div>
+
+            {/* Right AI vendor configuration */}
+            <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-5">
+              <div className="space-y-4 max-w-xl">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: selectedAiPreset.badgeColor }}
+                      />
+                      <h4 className="text-sm font-semibold truncate">{selectedAiPreset.name}</h4>
+                      {savedAiConfig?.apiKeyConfigured && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-medium">
+                          已存 Key
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      {selectedAiPreset.regionHint}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleSetActiveAiProvider(
+                          settings.activeAiProviderId === selectedAiPreset.id
+                            ? null
+                            : selectedAiPreset.id,
+                        )
+                      }
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+                        settings.activeAiProviderId === selectedAiPreset.id
+                          ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                          : 'border-black/10 dark:border-white/12 text-zinc-600 dark:text-zinc-300 hover:border-[#007aff]/50 hover:text-[#007aff]'
+                      }`}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>
+                        {settings.activeAiProviderId === selectedAiPreset.id
+                          ? '当前默认 AI'
+                          : '设为默认 AI'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* API Key */}
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
+                    <label className="text-zinc-500 flex items-center gap-1">
+                      <Key className="w-3.5 h-3.5" />
+                      <span>API Key（留空保持不变）</span>
+                    </label>
+                    <div className="flex items-center gap-3">
+                      {savedAiConfig?.apiKeyConfigured && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteAiKey()}
+                          className="text-[11px] text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                        >
+                          清除已存 Key
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenExternal(selectedAiPreset.apiKeyUrl)}
+                        className="inline-flex items-center gap-1 text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>前往获取 API Key</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="relative">
+                    <input
+                      type={showAiApiKey ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      value={aiApiKeyInput}
+                      onChange={(e) => setAiApiKeyInput(e.target.value)}
+                      placeholder={
+                        savedAiConfig?.apiKeyConfigured
+                          ? `已加密存储 (${savedAiConfig.apiKeyPreview ?? '••••'})，留空保持不变`
+                          : `粘贴 ${selectedAiPreset.shortName} API Key（sk-...）`
+                      }
+                      className="w-full h-9 pl-3 pr-9 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800 font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAiApiKey((v) => !v)}
+                      aria-label={showAiApiKey ? '隐藏 API Key' : '显示 API Key'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                    >
+                      {showAiApiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Base URL */}
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-zinc-500">API Base URL（OpenAI 兼容）</label>
+                    <button
+                      type="button"
+                      onClick={() => setAiBaseUrlInput(selectedAiPreset.defaultBaseUrl)}
+                      className="text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                    >
+                      恢复默认地址
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    value={aiBaseUrlInput}
+                    onChange={(e) => setAiBaseUrlInput(e.target.value)}
+                    placeholder={selectedAiPreset.defaultBaseUrl}
+                    className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800 font-mono text-[11.5px]"
+                  />
+                </div>
+
+                {/* Model name + suggestions */}
+                <div className="space-y-1.5">
+                  <label className="block text-zinc-500">模型名称</label>
+                  <input
+                    type="text"
+                    value={aiModelInput}
+                    onChange={(e) => setAiModelInput(e.target.value)}
+                    placeholder={selectedAiPreset.defaultModel}
+                    className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800 font-mono text-[11.5px]"
+                  />
+                  <div className="flex items-center flex-wrap gap-1.5">
+                    {selectedAiPreset.suggestedModels.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setAiModelInput(m)}
+                        className={`px-2 py-0.5 rounded-full text-[10.5px] font-mono border transition cursor-pointer ${
+                          aiModelInput.trim() === m
+                            ? 'bg-[#007aff]/12 border-[#007aff]/35 text-[#007aff]'
+                            : 'bg-zinc-50 dark:bg-zinc-800 border-black/10 dark:border-white/10 text-zinc-600 dark:text-zinc-300 hover:border-[#007aff]/40'
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Proxy */}
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
+                    <label className="flex items-center gap-1 text-zinc-500">
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>请求代理</span>
+                    </label>
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setAiProxyInput('direct')}
+                        className="text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                      >
+                        直连
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAiProxyInput('system')}
+                        className="text-[#007aff] hover:underline cursor-pointer"
+                      >
+                        跟随系统
+                      </button>
+                      {detectedSystemProxy && (
+                        <button
+                          type="button"
+                          onClick={() => setAiProxyInput(detectedSystemProxy)}
+                          className="text-[#007aff] hover:underline cursor-pointer"
+                        >
+                          填入 {detectedSystemProxy}
+                        </button>
+                      )}
+                      {aiProxyInput && (
+                        <button
+                          type="button"
+                          onClick={() => setAiProxyInput('')}
+                          className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:underline cursor-pointer"
+                        >
+                          清空
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    value={aiProxyInput}
+                    onChange={(e) => setAiProxyInput(e.target.value)}
+                    placeholder="direct（国内直连）、system（跟随系统），或 http://127.0.0.1:7897"
+                    className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                  />
+                </div>
+
+                {aiErrorMsg && (
+                  <div className="p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/25 text-rose-600 dark:text-rose-300 leading-relaxed">
+                    {aiErrorMsg}
+                  </div>
+                )}
+
+                {aiTestResult && (
+                  <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-800 dark:text-emerald-200 space-y-0.5">
+                    <div className="font-medium flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>
+                        连接成功 · {aiTestResult.model} ({aiTestResult.latencyMs}ms)
+                      </span>
+                    </div>
+                    <div className="text-[11px] opacity-85">回复预览：{aiTestResult.replyPreview}</div>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between pt-1">
+                  <button
+                    type="button"
+                    disabled={aiTesting || aiSaving}
+                    onClick={() => void handleTestAiProvider()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/8 disabled:opacity-50 cursor-pointer"
+                  >
+                    {aiTesting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#007aff]" />
+                    ) : (
+                      <Activity className="w-3.5 h-3.5 text-[#007aff]" />
+                    )}
+                    <span>{aiTesting ? '测试中...' : '测试连接'}</span>
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={aiSaving || aiTesting}
+                      onClick={() => void handleSaveAiProvider(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] disabled:opacity-50 cursor-pointer"
+                    >
+                      {aiSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>保存并设为默认</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {tab === 'oauth' && (
           <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-5">

@@ -701,4 +701,81 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     fireEvent.change(proxyInput, { target: { value: 'http://127.0.0.1:7897' } });
     expect(screen.getByRole('button', { name: '保存并重连' })).toBeInTheDocument();
   });
+
+  it('closes SettingsModal on Escape and scopes single-account vs global left-right split layout', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    const accounts = useMailStore.getState().accounts;
+    expect(accounts.length).toBeGreaterThanOrEqual(2);
+    const first = accounts[0];
+    const second = accounts[1];
+
+    // 1. Single-account scoped mode: no global tabs, no other account email, Esc closes
+    const onCloseSingle = vi.fn();
+    const { unmount } = render(
+      <SettingsModal open initialAccount={first} onClose={onCloseSingle} />,
+    );
+
+    expect(screen.queryByRole('button', { name: '外观与沙盒' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Gmail OAuth2' })).not.toBeInTheDocument();
+    expect(screen.queryByText(second.email)).not.toBeInTheDocument();
+    expect(screen.getByDisplayValue(first.email)).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onCloseSingle).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // 2. Global settings mode: all tabs visible, left-right account list switches right editor, Esc closes
+    const onCloseGlobal = vi.fn();
+    render(<SettingsModal open initialAccount={null} onClose={onCloseGlobal} />);
+
+    expect(screen.getByRole('button', { name: '外观与沙盒' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Gmail OAuth2' })).toBeInTheDocument();
+    const accountsTab = screen.getByRole('button', {
+      name: `账号管理 (${accounts.length})`,
+    });
+    expect(accountsTab).toBeInTheDocument();
+
+    fireEvent.click(accountsTab);
+    expect(screen.getByText(`已绑定账号 (${accounts.length})`)).toBeInTheDocument();
+    expect(screen.getByDisplayValue(first.email)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(second.email) }));
+    await waitFor(() => {
+      expect(screen.getByDisplayValue(second.email)).toBeInTheDocument();
+      expect(screen.getByDisplayValue(second.displayName)).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onCloseGlobal).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates account color quickly from sidebar right-click context menu without reconnecting', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    const target = useMailStore.getState().accounts[0];
+    const originalStatus = target.syncStatus;
+
+    render(
+      <AccountSidebar
+        width={260}
+        onOpenAddAccount={() => {}}
+        onSelectAccountSettings={() => {}}
+      />,
+    );
+
+    fireEvent.contextMenu(screen.getByText(target.email));
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    expect(screen.getByText('快捷标识色')).toBeInTheDocument();
+    expect(screen.getByLabelText('快捷自定义颜色盘')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '快捷选择颜色 #10b981' }));
+    await waitFor(() => {
+      const updated = useMailStore.getState().accounts.find((a) => a.id === target.id);
+      expect(updated?.colorHex).toBe('#10b981');
+      expect(updated?.syncStatus).toBe(originalStatus);
+    });
+  });
 });

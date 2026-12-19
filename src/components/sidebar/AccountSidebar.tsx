@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Archive,
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -11,6 +12,7 @@ import {
   GripVertical,
   Inbox,
   Pencil,
+  Pipette,
   Plus,
   RefreshCw,
   Send,
@@ -24,6 +26,9 @@ import { useMailStore } from '../../stores/useMailStore';
 import type { AccountSummary, FolderRole } from '../../types/mail';
 import { parseAccountDiagnosis } from '../../utils/accountDiagnostics';
 import { isWindowsRuntime } from '../../utils/sanitizeMailHtml';
+import { ACCOUNT_PRESET_COLORS } from '../common/AccountColorPicker';
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 interface AccountSidebarProps {
   width: number;
@@ -175,6 +180,15 @@ export function AccountSidebar({
     y: number;
   } | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const quickColorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (quickColorTimerRef.current) {
+        clearTimeout(quickColorTimerRef.current);
+      }
+    };
+  }, []);
 
   const accountIds = useMemo(() => accounts.map((a) => a.id), [accounts]);
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
@@ -248,6 +262,62 @@ export function AccountSidebar({
       showToast(`已移除账号 ${acc.email}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const commitQuickColor = async (
+    accountId: string,
+    cleanHex: string,
+    prevHex: string,
+    silentToast: boolean,
+  ) => {
+    try {
+      await mailApi.accountUpdateColor(accountId, cleanHex, settings.demoMode);
+      if (!silentToast) {
+        showToast('已更新标识色（无需重连）');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(msg);
+      useMailStore.setState((s) => ({
+        accounts: s.accounts.map((a) => (a.id === accountId ? { ...a, colorHex: prevHex } : a)),
+      }));
+    }
+  };
+
+  const persistQuickColor = (
+    acc: AccountSummary,
+    nextHex: string,
+    opts?: { closeAfter?: boolean; debounced?: boolean },
+  ) => {
+    const trimmed = nextHex.trim();
+    if (!HEX_COLOR_RE.test(trimmed)) return;
+    const cleanHex = trimmed.toLowerCase();
+    const prevHex =
+      useMailStore.getState().accounts.find((a) => a.id === acc.id)?.colorHex ?? acc.colorHex;
+
+    useMailStore.setState((s) => ({
+      accounts: s.accounts.map((a) => (a.id === acc.id ? { ...a, colorHex: cleanHex } : a)),
+    }));
+
+    if (opts?.debounced) {
+      if (quickColorTimerRef.current) {
+        clearTimeout(quickColorTimerRef.current);
+      }
+      quickColorTimerRef.current = setTimeout(() => {
+        quickColorTimerRef.current = null;
+        void commitQuickColor(acc.id, cleanHex, prevHex, true);
+      }, 150);
+    } else {
+      if (quickColorTimerRef.current) {
+        clearTimeout(quickColorTimerRef.current);
+        quickColorTimerRef.current = null;
+      }
+      void commitQuickColor(acc.id, cleanHex, prevHex, false);
+    }
+
+    if (opts?.closeAfter) {
+      setContextMenu(null);
     }
   };
 
@@ -442,8 +512,8 @@ export function AccountSidebar({
                         setConfirmDeleteId(null);
                         setContextMenu({
                           accountId: acc.id,
-                          x: Math.min(e.clientX, Math.max(12, vw - 216)),
-                          y: Math.min(e.clientY, Math.max(12, vh - 230)),
+                          x: Math.min(e.clientX, Math.max(12, vw - 236)),
+                          y: Math.min(e.clientY, Math.max(12, vh - 320)),
                         });
                       }}
                       onPointerDown={(e) => {
@@ -622,14 +692,93 @@ export function AccountSidebar({
           role="menu"
           onPointerDown={(e) => e.stopPropagation()}
           style={{ left: contextMenu.x, top: contextMenu.y }}
-          className="fixed z-50 w-52 py-1.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-black/10 dark:border-white/12 shadow-2xl text-xs text-zinc-800 dark:text-zinc-100"
+          className="fixed z-50 w-56 py-1.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-black/10 dark:border-white/12 shadow-2xl text-xs text-zinc-800 dark:text-zinc-100"
         >
-          <div className="px-3 py-1 border-b border-black/6 dark:border-white/8 mb-1">
+          <div className="px-3 py-1 border-b border-black/6 dark:border-white/8">
             <div className="font-medium truncate">{contextAccount.displayName}</div>
             <div className="text-[10.5px] text-zinc-500 dark:text-zinc-400 truncate">
               {contextAccount.email}
             </div>
           </div>
+
+          {(() => {
+            const currentHex = HEX_COLOR_RE.test(contextAccount.colorHex.trim())
+              ? contextAccount.colorHex.trim().toLowerCase()
+              : '#007aff';
+            const isCustom = !ACCOUNT_PRESET_COLORS.some(
+              (c) => c.toLowerCase() === currentHex,
+            );
+            return (
+              <div className="px-3 py-2 border-b border-black/6 dark:border-white/8 mb-1 space-y-1.5">
+                <div className="flex items-center justify-between text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                  <span>快捷标识色</span>
+                  <span className="font-mono uppercase">{currentHex}</span>
+                </div>
+                <div className="flex items-center flex-wrap gap-1.5">
+                  {ACCOUNT_PRESET_COLORS.map((c) => {
+                    const selected = c.toLowerCase() === currentHex;
+                    return (
+                      <button
+                        key={c}
+                        type="button"
+                        aria-label={`快捷选择颜色 ${c}`}
+                        title={c}
+                        onClick={() =>
+                          persistQuickColor(contextAccount, c, { closeAfter: true })
+                        }
+                        style={{ backgroundColor: c }}
+                        className={`w-4 h-4 rounded-full flex items-center justify-center transition cursor-pointer shrink-0 ${
+                          selected
+                            ? 'ring-2 ring-offset-1 ring-[#007aff] dark:ring-offset-zinc-900 scale-110'
+                            : 'opacity-85 hover:opacity-100 hover:scale-110'
+                        }`}
+                      >
+                        {selected && <Check className="w-2.5 h-2.5 text-white drop-shadow-2xs" />}
+                      </button>
+                    );
+                  })}
+                  <label
+                    title="自定义颜色盘"
+                    onClick={(e) => e.stopPropagation()}
+                    className={`relative w-4 h-4 rounded-full cursor-pointer shrink-0 flex items-center justify-center transition ${
+                      isCustom
+                        ? 'ring-2 ring-offset-1 ring-[#007aff] dark:ring-offset-zinc-900 scale-110'
+                        : 'hover:scale-110'
+                    }`}
+                    style={{
+                      background: isCustom
+                        ? currentHex
+                        : 'conic-gradient(from 0deg, #ff3b30, #ff9500, #ffcc00, #34c759, #00c7be, #007aff, #af52de, #ff2d55, #ff3b30)',
+                    }}
+                  >
+                    {isCustom ? (
+                      <Pipette className="w-2.5 h-2.5 text-white drop-shadow-2xs pointer-events-none" />
+                    ) : (
+                      <span className="w-1.5 h-1.5 rounded-full bg-white dark:bg-zinc-900 pointer-events-none" />
+                    )}
+                    <input
+                      type="color"
+                      aria-label="快捷自定义颜色盘"
+                      value={currentHex}
+                      onChange={(e) =>
+                        persistQuickColor(contextAccount, e.target.value, {
+                          debounced: true,
+                          closeAfter: false,
+                        })
+                      }
+                      onBlur={(e) =>
+                        persistQuickColor(contextAccount, e.target.value, {
+                          debounced: false,
+                          closeAfter: false,
+                        })
+                      }
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    />
+                  </label>
+                </div>
+              </div>
+            );
+          })()}
 
           <button
             type="button"

@@ -94,6 +94,18 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
   }, []);
 
   useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
     if (open) {
       resetFormForProvider('netease163');
     }
@@ -210,20 +222,32 @@ export function AccountWizardModal({ open, onClose }: AccountWizardModalProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
+    <div
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4"
+    >
       <div className="w-full max-w-xl rounded-2xl bg-white dark:bg-zinc-900 border border-black/10 dark:border-white/12 shadow-2xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-black/8 dark:border-white/10 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-[#007aff]" />
             <h3 className="text-sm font-semibold">添加邮箱账号（预设与独立代理向导）</h3>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10 border border-black/10 dark:border-white/12 text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+              Esc
+            </kbd>
+            <button
+              type="button"
+              aria-label="关闭添加账号窗口"
+              title="关闭 (Esc)"
+              onClick={onClose}
+              className="p-1 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <form

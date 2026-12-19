@@ -12,6 +12,7 @@ import {
   Globe,
   Key,
   Loader2,
+  Plus,
   RefreshCw,
   ShieldAlert,
   Trash2,
@@ -29,6 +30,7 @@ interface SettingsModalProps {
   initialAccount: AccountSummary | null;
   autoRunTest?: boolean;
   onClose: () => void;
+  onOpenAddAccount?: () => void;
 }
 
 export function SettingsModal({
@@ -36,6 +38,7 @@ export function SettingsModal({
   initialAccount,
   autoRunTest = false,
   onClose,
+  onOpenAddAccount,
 }: SettingsModalProps) {
   const {
     appVersion,
@@ -127,6 +130,20 @@ export function SettingsModal({
     setShowRawDiagnosis(false);
   }, []);
 
+  const isSingleAccountMode = initialAccount !== null;
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   useEffect(() => {
     if (!open) {
       loadedFormKeyRef.current = null;
@@ -136,12 +153,16 @@ export function SettingsModal({
     if (initialAccount) {
       setTab('accounts');
       setSelectedAccId(initialAccount.id);
+    } else {
+      setTab('general');
     }
   }, [open, initialAccount]);
 
   useEffect(() => {
     if (!open) return;
-    const acc = accounts.find((a) => a.id === selectedAccId) ?? accounts[0];
+    const acc = isSingleAccountMode
+      ? accounts.find((a) => a.id === initialAccount.id)
+      : accounts.find((a) => a.id === selectedAccId) ?? accounts[0];
     if (!acc) return;
     if (acc.id !== selectedAccId) {
       setSelectedAccId(acc.id);
@@ -151,9 +172,11 @@ export function SettingsModal({
       loadedFormKeyRef.current = key;
       populateFormFromAccount(acc);
     }
-  }, [open, selectedAccId, accounts, populateFormFromAccount]);
+  }, [open, isSingleAccountMode, initialAccount, selectedAccId, accounts, populateFormFromAccount]);
 
-  const activeAccount = accounts.find((a) => a.id === selectedAccId) ?? null;
+  const activeAccount = isSingleAccountMode
+    ? accounts.find((a) => a.id === initialAccount.id) ?? null
+    : accounts.find((a) => a.id === selectedAccId) ?? accounts[0] ?? null;
 
   const runHealthTestForId = useCallback(
     async (accountId: string) => {
@@ -337,6 +360,9 @@ export function SettingsModal({
     loadedFormKeyRef.current = null;
     await refreshData();
     showToast(`已移除账号 ${activeAccount.email}`);
+    if (isSingleAccountMode) {
+      onClose();
+    }
   };
 
   const handleSaveGmailClient = async () => {
@@ -352,257 +378,17 @@ export function SettingsModal({
 
   const activeDiagnosis = activeAccount ? parseAccountDiagnosis(activeAccount) : null;
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-      <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-zinc-900 border border-black/10 dark:border-white/12 shadow-2xl overflow-hidden text-xs">
-        <div className="px-5 py-3.5 border-b border-black/8 dark:border-white/10 flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <h3 className="text-sm font-semibold">系统设置与账户维护</h3>
-            <div className="flex items-center gap-1 bg-black/5 dark:bg-white/8 p-0.5 rounded-lg">
-              {[
-                { id: 'general', label: '外观与沙盒' },
-                { id: 'accounts', label: '账号代理与体检' },
-                { id: 'oauth', label: 'Gmail OAuth2' },
-              ].map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTab(t.id as typeof tab)}
-                  className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
-                    tab === t.id
-                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
-                      : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+  const renderAccountEditor = () => {
+    if (!activeAccount) {
+      return (
+        <div className="flex flex-col items-center justify-center py-12 text-zinc-400">
+          未找到该账号信息，可能已被移除
         </div>
+      );
+    }
 
-        <div className="p-5 max-h-[78vh] overflow-y-auto mac-scrollbar space-y-4">
-          {tab === 'general' && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-3 gap-2">
-                {(['system', 'light', 'dark'] as const).map((theme) => (
-                  <button
-                    key={theme}
-                    type="button"
-                    onClick={() => void setThemeWithTransition(theme)}
-                    className={`py-2.5 rounded-xl border font-medium cursor-pointer ${
-                      settings.theme === theme
-                        ? 'border-[#007aff] bg-[#007aff]/10 text-[#007aff]'
-                        : 'border-black/10 dark:border-white/10'
-                    }`}
-                  >
-                    {theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色模式' : '深色模式'}
-                  </button>
-                ))}
-              </div>
-
-              <label className="flex items-center justify-between p-3 rounded-xl border border-black/8 dark:border-white/10 cursor-pointer">
-                <div>
-                  <div className="font-medium">关闭主窗口时最小化到系统托盘</div>
-                  <div className="text-zinc-500 mt-0.5">保持 IMAP IDLE 长连接后台收信与推送</div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.minimizeToTrayOnClose}
-                  onChange={(e) =>
-                    void updateSettings({ minimizeToTrayOnClose: e.target.checked })
-                  }
-                />
-              </label>
-
-              <label className="flex items-center justify-between p-3 rounded-xl border border-black/8 dark:border-white/10 cursor-pointer">
-                <div>
-                  <div className="font-medium">预览 Windows 11 右上角窗口控制栏</div>
-                  <div className="text-zinc-500 mt-0.5">在 macOS 开发机上切换显示 Win11 原生感右上角最小化/最大化/关闭按钮</div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.previewWin11Controls}
-                  onChange={(e) =>
-                    void updateSettings({ previewWin11Controls: e.target.checked })
-                  }
-                />
-              </label>
-
-              <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/8 flex items-center justify-between gap-4">
-                <div className="space-y-0.5">
-                  <div className="font-medium flex items-center gap-1.5">
-                    <Database className="w-4 h-4 text-amber-600" />
-                    <span>内置 6 账号 Demo 演示沙盒</span>
-                  </div>
-                  <p className="text-zinc-500 dark:text-zinc-400">
-                    开启时展示 6 个覆盖 iCloud / 163 / QQ / Gmail 的模拟账号；关闭后切换为本地 SQLCipher 加密数据库与真实 Keyring 凭据。
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.demoMode}
-                  onChange={(e) => void setDemoMode(e.target.checked)}
-                />
-              </div>
-
-              {/* In-app GitHub Release Updater */}
-              <div className="p-3.5 rounded-xl border border-black/8 dark:border-white/10 bg-zinc-50/70 dark:bg-zinc-800/40 space-y-2.5">
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <div className="font-medium flex items-center gap-1.5">
-                      <ArrowDownToLine className="w-4 h-4 text-[#007aff]" />
-                      <span>软件更新 (GitHub Release)</span>
-                      <span className="px-1.5 py-0.5 rounded bg-black/6 dark:bg-white/10 text-[10.5px] font-mono">
-                        v{appVersion}
-                      </span>
-                    </div>
-                    <p className="text-zinc-500 dark:text-zinc-400 mt-0.5">
-                      {updateStatus === 'checking'
-                        ? '正在连接 GitHub Releases 检查更新...'
-                        : updateStatus === 'up_to_date'
-                          ? `当前 v${appVersion} 已是最新版本`
-                          : updateStatus === 'available' && availableUpdate
-                            ? `检测到新版本 v${availableUpdate.version}（已签名校验，支持应用内热更新重启）`
-                            : updateStatus === 'downloading'
-                              ? `正在下载更新包 (${updateProgress.percent ?? 0}%)...`
-                              : updateStatus === 'installing'
-                                ? '下载完成，正在验证签名并准备重启...'
-                                : updateStatus === 'error' && updateError
-                                  ? `检查或安装更新失败：${updateError}`
-                                  : '推新版本到 GitHub Release 后，可在此直接下载签名包并自动重启升级'}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={
-                      updateStatus === 'checking' ||
-                      updateStatus === 'downloading' ||
-                      updateStatus === 'installing'
-                    }
-                    onClick={() => void checkForUpdate({ silent: false })}
-                    className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-zinc-900 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${updateStatus === 'checking' ? 'animate-spin text-[#007aff]' : ''}`}
-                    />
-                    <span>{updateStatus === 'checking' ? '检查中...' : '检查更新'}</span>
-                  </button>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <label className="text-[11px] text-zinc-500">
-                      更新下载代理（留空自动跟随系统代理；也支持直接填 127.0.0.1:端口）
-                    </label>
-                    {detectedSystemProxy && (
-                      <button
-                        type="button"
-                        onClick={() => setUpdateProxyUrl(detectedSystemProxy)}
-                        className="text-[11px] text-[#007aff] hover:underline shrink-0 cursor-pointer"
-                      >
-                        填入系统代理 ({detectedSystemProxy})
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    type="text"
-                    value={updateProxyUrl}
-                    onChange={(e) => setUpdateProxyUrl(e.target.value)}
-                    placeholder={
-                      detectedSystemProxy
-                        ? `留空自动使用系统代理 (${detectedSystemProxy})`
-                        : '留空跟随系统网络；如 socks5://127.0.0.1:7897 或 127.0.0.1:7897'
-                    }
-                    className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
-                  />
-                </div>
-
-                {availableUpdate && (
-                  <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-emerald-800 dark:text-emerald-200">
-                        可用更新：v{availableUpdate.version}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={
-                          updateStatus === 'downloading' || updateStatus === 'installing'
-                        }
-                        onClick={() => void installAvailableUpdate()}
-                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#007aff] hover:bg-[#0066d6] text-white font-medium disabled:opacity-50 cursor-pointer"
-                      >
-                        {(updateStatus === 'downloading' || updateStatus === 'installing') && (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        )}
-                        <span>
-                          {updateStatus === 'downloading'
-                            ? `下载中 ${updateProgress.percent ?? 0}%`
-                            : updateStatus === 'installing'
-                              ? '正在安装重启...'
-                              : '立即下载并重启更新'}
-                        </span>
-                      </button>
-                    </div>
-                    {availableUpdate.body && (
-                      <p className="text-[11px] text-emerald-900/85 dark:text-emerald-200/85 whitespace-pre-wrap leading-relaxed">
-                        {availableUpdate.body}
-                      </p>
-                    )}
-                    {(updateStatus === 'downloading' || updateStatus === 'installing') && (
-                      <div className="h-1.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
-                        <div
-                          className="h-full bg-[#007aff] transition-all duration-200"
-                          style={{ width: `${updateProgress.percent ?? 15}%` }}
-                        />
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {tab === 'accounts' && (
-            <div className="space-y-4">
-              {accounts.length === 0 ? (
-                <div className="text-center py-8 text-zinc-400">当前模式下暂无账号</div>
-              ) : (
-                <>
-                  <div className="flex gap-1.5 overflow-x-auto pb-1">
-                    {accounts.map((acc) => (
-                      <button
-                        key={acc.id}
-                        type="button"
-                        onClick={() => setSelectedAccId(acc.id)}
-                        className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer ${
-                          acc.id === selectedAccId
-                            ? 'border-[#007aff] bg-[#007aff]/10 text-[#007aff]'
-                            : 'border-black/10 dark:border-white/10'
-                        }`}
-                      >
-                        <span
-                          className="w-2 h-2 rounded-full"
-                          style={{ backgroundColor: acc.colorHex }}
-                        />
-                        <span>{acc.displayName}</span>
-                        {(acc.syncStatus === 'offline' || acc.syncStatus === 'auth_error') && (
-                          <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                        )}
-                      </button>
-                    ))}
-                  </div>
-
-                  {activeAccount && (
-                    <div className="space-y-3.5 p-4 rounded-xl border border-black/8 dark:border-white/10">
+    return (
+      <div className="space-y-3.5">
                       {/* Header + delete */}
                       <div className="flex items-center justify-between gap-2">
                         <div>
@@ -1014,15 +800,386 @@ export function SettingsModal({
                           )}
                         </div>
                       )}
+      </div>
+    );
+  };
+
+  if (isSingleAccountMode) {
+    const headerColor = activeAccount?.colorHex ?? initialAccount.colorHex ?? '#007aff';
+    const headerName = activeAccount?.displayName ?? initialAccount.displayName;
+    const headerEmail = activeAccount?.email ?? initialAccount.email;
+
+    return (
+      <div
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4"
+      >
+        <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-zinc-900 border border-black/10 dark:border-white/12 shadow-2xl overflow-hidden text-xs flex flex-col max-h-[86vh]">
+          <div className="px-5 py-3.5 border-b border-black/8 dark:border-white/10 flex items-center justify-between gap-3 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span
+                className="w-3 h-3 rounded-full shrink-0 ring-2 ring-black/10 dark:ring-white/15"
+                style={{ backgroundColor: headerColor }}
+              />
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold truncate">账号设置 · {headerName}</h3>
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                  {headerEmail}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10 border border-black/10 dark:border-white/12 text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+                Esc
+              </kbd>
+              <button
+                type="button"
+                aria-label="关闭设置"
+                title="关闭 (Esc)"
+                onClick={onClose}
+                className="p-1 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-5">
+            {renderAccountEditor()}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4"
+    >
+      <div className="w-full max-w-4xl h-[min(680px,84vh)] rounded-2xl bg-white dark:bg-zinc-900 border border-black/10 dark:border-white/12 shadow-2xl overflow-hidden text-xs flex flex-col">
+        <div className="px-5 py-3.5 border-b border-black/8 dark:border-white/10 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-4 min-w-0">
+            <h3 className="text-sm font-semibold shrink-0">系统设置与账户维护</h3>
+            <div className="flex items-center gap-1 bg-black/5 dark:bg-white/8 p-0.5 rounded-lg">
+              {[
+                { id: 'general', label: '外观与沙盒' },
+                { id: 'accounts', label: `账号管理 (${accounts.length})` },
+                { id: 'oauth', label: 'Gmail OAuth2' },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTab(t.id as typeof tab)}
+                  className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer whitespace-nowrap ${
+                    tab === t.id
+                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
+                      : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-white'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10 border border-black/10 dark:border-white/12 text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+              Esc
+            </kbd>
+            <button
+              type="button"
+              aria-label="关闭设置"
+              title="关闭 (Esc)"
+              onClick={onClose}
+              className="p-1 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {tab === 'general' && (
+          <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-5">
+            <div className="max-w-2xl mx-auto space-y-4">
+              <div className="grid grid-cols-3 gap-2">
+                {(['system', 'light', 'dark'] as const).map((theme) => (
+                  <button
+                    key={theme}
+                    type="button"
+                    onClick={() => void setThemeWithTransition(theme)}
+                    className={`py-2.5 rounded-xl border font-medium cursor-pointer ${
+                      settings.theme === theme
+                        ? 'border-[#007aff] bg-[#007aff]/10 text-[#007aff]'
+                        : 'border-black/10 dark:border-white/10'
+                    }`}
+                  >
+                    {theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色模式' : '深色模式'}
+                  </button>
+                ))}
+              </div>
+
+              <label className="flex items-center justify-between p-3 rounded-xl border border-black/8 dark:border-white/10 cursor-pointer">
+                <div>
+                  <div className="font-medium">关闭主窗口时最小化到系统托盘</div>
+                  <div className="text-zinc-500 mt-0.5">保持 IMAP IDLE 长连接后台收信与推送</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.minimizeToTrayOnClose}
+                  onChange={(e) =>
+                    void updateSettings({ minimizeToTrayOnClose: e.target.checked })
+                  }
+                />
+              </label>
+
+              <label className="flex items-center justify-between p-3 rounded-xl border border-black/8 dark:border-white/10 cursor-pointer">
+                <div>
+                  <div className="font-medium">预览 Windows 11 右上角窗口控制栏</div>
+                  <div className="text-zinc-500 mt-0.5">在 macOS 开发机上切换显示 Win11 原生感右上角最小化/最大化/关闭按钮</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.previewWin11Controls}
+                  onChange={(e) =>
+                    void updateSettings({ previewWin11Controls: e.target.checked })
+                  }
+                />
+              </label>
+
+              <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/8 flex items-center justify-between gap-4">
+                <div className="space-y-0.5">
+                  <div className="font-medium flex items-center gap-1.5">
+                    <Database className="w-4 h-4 text-amber-600" />
+                    <span>内置 6 账号 Demo 演示沙盒</span>
+                  </div>
+                  <p className="text-zinc-500 dark:text-zinc-400">
+                    开启时展示 6 个覆盖 iCloud / 163 / QQ / Gmail 的模拟账号；关闭后切换为本地 SQLCipher 加密数据库与真实 Keyring 凭据。
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.demoMode}
+                  onChange={(e) => void setDemoMode(e.target.checked)}
+                />
+              </div>
+
+              {/* In-app GitHub Release Updater */}
+              <div className="p-3.5 rounded-xl border border-black/8 dark:border-white/10 bg-zinc-50/70 dark:bg-zinc-800/40 space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="font-medium flex items-center gap-1.5">
+                      <ArrowDownToLine className="w-4 h-4 text-[#007aff]" />
+                      <span>软件更新 (GitHub Release)</span>
+                      <span className="px-1.5 py-0.5 rounded bg-black/6 dark:bg-white/10 text-[10.5px] font-mono">
+                        v{appVersion}
+                      </span>
                     </div>
-                  )}
-                </>
+                    <p className="text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      {updateStatus === 'checking'
+                        ? '正在连接 GitHub Releases 检查更新...'
+                        : updateStatus === 'up_to_date'
+                          ? `当前 v${appVersion} 已是最新版本`
+                          : updateStatus === 'available' && availableUpdate
+                            ? `检测到新版本 v${availableUpdate.version}（已签名校验，支持应用内热更新重启）`
+                            : updateStatus === 'downloading'
+                              ? `正在下载更新包 (${updateProgress.percent ?? 0}%)...`
+                              : updateStatus === 'installing'
+                                ? '下载完成，正在验证签名并准备重启...'
+                                : updateStatus === 'error' && updateError
+                                  ? `检查或安装更新失败：${updateError}`
+                                  : '推新版本到 GitHub Release 后，可在此直接下载签名包并自动重启升级'}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={
+                      updateStatus === 'checking' ||
+                      updateStatus === 'downloading' ||
+                      updateStatus === 'installing'
+                    }
+                    onClick={() => void checkForUpdate({ silent: false })}
+                    className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-zinc-900 hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${updateStatus === 'checking' ? 'animate-spin text-[#007aff]' : ''}`}
+                    />
+                    <span>{updateStatus === 'checking' ? '检查中...' : '检查更新'}</span>
+                  </button>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-[11px] text-zinc-500">
+                      更新下载代理（留空自动跟随系统代理；也支持直接填 127.0.0.1:端口）
+                    </label>
+                    {detectedSystemProxy && (
+                      <button
+                        type="button"
+                        onClick={() => setUpdateProxyUrl(detectedSystemProxy)}
+                        className="text-[11px] text-[#007aff] hover:underline shrink-0 cursor-pointer"
+                      >
+                        填入系统代理 ({detectedSystemProxy})
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    value={updateProxyUrl}
+                    onChange={(e) => setUpdateProxyUrl(e.target.value)}
+                    placeholder={
+                      detectedSystemProxy
+                        ? `留空自动使用系统代理 (${detectedSystemProxy})`
+                        : '留空跟随系统网络；如 socks5://127.0.0.1:7897 或 127.0.0.1:7897'
+                    }
+                    className="w-full h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900"
+                  />
+                </div>
+
+                {availableUpdate && (
+                  <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-emerald-800 dark:text-emerald-200">
+                        可用更新：v{availableUpdate.version}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={
+                          updateStatus === 'downloading' || updateStatus === 'installing'
+                        }
+                        onClick={() => void installAvailableUpdate()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#007aff] hover:bg-[#0066d6] text-white font-medium disabled:opacity-50 cursor-pointer"
+                      >
+                        {(updateStatus === 'downloading' || updateStatus === 'installing') && (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        )}
+                        <span>
+                          {updateStatus === 'downloading'
+                            ? `下载中 ${updateProgress.percent ?? 0}%`
+                            : updateStatus === 'installing'
+                              ? '正在安装重启...'
+                              : '立即下载并重启更新'}
+                        </span>
+                      </button>
+                    </div>
+                    {availableUpdate.body && (
+                      <p className="text-[11px] text-emerald-900/85 dark:text-emerald-200/85 whitespace-pre-wrap leading-relaxed">
+                        {availableUpdate.body}
+                      </p>
+                    )}
+                    {(updateStatus === 'downloading' || updateStatus === 'installing') && (
+                      <div className="h-1.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full bg-[#007aff] transition-all duration-200"
+                          style={{ width: `${updateProgress.percent ?? 15}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'accounts' &&
+          (accounts.length === 0 ? (
+            <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 text-zinc-400 p-6">
+              <div>当前模式下暂无账号</div>
+              {onOpenAddAccount && (
+                <button
+                  type="button"
+                  onClick={onOpenAddAccount}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>添加邮箱账号</span>
+                </button>
               )}
             </div>
-          )}
+          ) : (
+            <div className="flex-1 min-h-0 flex overflow-hidden">
+              {/* Left account rail */}
+              <div className="w-60 shrink-0 border-r border-black/8 dark:border-white/10 bg-zinc-50/75 dark:bg-zinc-950/40 flex flex-col">
+                <div className="px-3 py-2.5 border-b border-black/6 dark:border-white/8 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 shrink-0">
+                  已绑定账号 ({accounts.length})
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-2 space-y-1">
+                  {accounts.map((acc) => {
+                    const selected = acc.id === activeAccount?.id;
+                    const statusDotClass =
+                      acc.syncStatus === 'online'
+                        ? 'bg-emerald-500'
+                        : acc.syncStatus === 'syncing'
+                          ? 'bg-sky-500 animate-pulse'
+                          : acc.syncStatus === 'auth_error'
+                            ? 'bg-rose-500'
+                            : 'bg-amber-500';
+                    const statusTitle =
+                      acc.syncStatus === 'online'
+                        ? '在线'
+                        : acc.syncStatus === 'syncing'
+                          ? '同步中'
+                          : acc.syncStatus === 'auth_error'
+                            ? '认证异常'
+                            : '离线';
+                    return (
+                      <button
+                        key={acc.id}
+                        type="button"
+                        onClick={() => setSelectedAccId(acc.id)}
+                        className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition cursor-pointer ${
+                          selected
+                            ? 'bg-[#007aff]/12 dark:bg-[#007aff]/20 text-zinc-900 dark:text-white ring-1 ring-[#007aff]/35'
+                            : 'hover:bg-black/5 dark:hover:bg-white/6 text-zinc-700 dark:text-zinc-200'
+                        }`}
+                      >
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: acc.colorHex }}
+                        />
+                        <span className="flex-1 min-w-0">
+                          <span className="block font-medium truncate">{acc.displayName}</span>
+                          <span className="block text-[10.5px] text-zinc-500 dark:text-zinc-400 truncate">
+                            {acc.email}
+                          </span>
+                        </span>
+                        <span
+                          title={statusTitle}
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDotClass}`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+                {onOpenAddAccount && (
+                  <div className="p-2 border-t border-black/6 dark:border-white/8 shrink-0">
+                    <button
+                      type="button"
+                      onClick={onOpenAddAccount}
+                      className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg border border-dashed border-black/15 dark:border-white/20 text-zinc-600 dark:text-zinc-300 hover:border-[#007aff] hover:text-[#007aff] hover:bg-[#007aff]/6 transition cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>添加邮箱账号</span>
+                    </button>
+                  </div>
+                )}
+              </div>
 
-          {tab === 'oauth' && (
-            <div className="space-y-3">
+              {/* Right editor panel */}
+              <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-5">
+                {renderAccountEditor()}
+              </div>
+            </div>
+          ))}
+
+        {tab === 'oauth' && (
+          <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-5">
+            <div className="max-w-2xl mx-auto space-y-3">
               <div className="p-3 rounded-xl bg-sky-500/8 border border-sky-500/20 text-sky-900 dark:text-sky-200 leading-relaxed space-y-2">
                 <p>
                   为保证代码库不包含硬编码密钥，Google Desktop OAuth 2.0 凭据支持从构建环境变量（`OPENMAIL_GMAIL_CLIENT_ID`）或本地 `.env.local` 读取，也可在此手动配置并加密存入本地 Keyring。
@@ -1081,8 +1238,8 @@ export function SettingsModal({
                 </button>
               </div>
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -237,6 +237,11 @@ export default function App() {
           setSettingsOpen(false);
           setSettingsAutoTest(false);
         }}
+        onOpenAddAccount={() => {
+          setSettingsOpen(false);
+          setSettingsAutoTest(false);
+          setWizardOpen(true);
+        }}
       />
     </div>
   );

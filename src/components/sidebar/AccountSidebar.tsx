@@ -29,6 +29,7 @@ import { isWindowsRuntime } from '../../utils/sanitizeMailHtml';
 import { ACCOUNT_PRESET_COLORS } from '../common/AccountColorPicker';
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const ACCOUNTS_COLLAPSED_STORAGE_KEY = 'openmail.sidebarAccountsCollapsed.v1';
 
 interface AccountSidebarProps {
   width: number;
@@ -170,9 +171,17 @@ export function AccountSidebar({
     reorderAccounts,
     syncNow,
     refreshData,
+    updateSettings,
     showToast,
   } = useMailStore();
 
+  const [accountsSectionCollapsed, setAccountsSectionCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ACCOUNTS_COLLAPSED_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [expandedAccounts, setExpandedAccounts] = useState<Record<string, boolean>>({});
   const [contextMenu, setContextMenu] = useState<{
     accountId: string;
@@ -256,6 +265,9 @@ export function AccountSidebar({
     }
     try {
       await mailApi.accountDelete(acc.id, settings.demoMode);
+      if (settings.defaultSendAccountId === acc.id) {
+        await updateSettings({ defaultSendAccountId: null });
+      }
       setContextMenu(null);
       setConfirmDeleteId(null);
       await refreshData();
@@ -433,22 +445,62 @@ export function AccountSidebar({
           </div>
         </section>
 
-        {/* Accounts Section (Supports vertical pointer drag-and-drop reordering & right-click menu) */}
+        {/* Accounts Section (Supports collapsible header, vertical pointer drag-and-drop reordering & right-click menu) */}
         <section>
-          <div className="px-2.5 pb-1.5 flex items-center justify-between">
-            <span className="text-[11px] font-semibold tracking-wider uppercase text-zinc-500 dark:text-zinc-400">
-              邮箱账号 ({accounts.length})
-            </span>
+          <div className="px-2 pb-1.5 flex items-center justify-between gap-1">
+            <button
+              type="button"
+              aria-expanded={!accountsSectionCollapsed}
+              aria-label={accountsSectionCollapsed ? '展开邮箱账号列表' : '收起邮箱账号列表'}
+              onClick={() => {
+                setAccountsSectionCollapsed((prev) => {
+                  const next = !prev;
+                  try {
+                    localStorage.setItem(ACCOUNTS_COLLAPSED_STORAGE_KEY, next ? '1' : '0');
+                  } catch {
+                    // ignore storage errors
+                  }
+                  return next;
+                });
+              }}
+              className="flex items-center gap-1 px-1 py-0.5 rounded-md hover:bg-black/6 dark:hover:bg-white/8 text-[11px] font-semibold tracking-wider uppercase text-zinc-500 dark:text-zinc-400 transition cursor-pointer min-w-0"
+            >
+              {accountsSectionCollapsed ? (
+                <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="truncate">邮箱账号 ({accounts.length})</span>
+              {accountsSectionCollapsed &&
+                accounts.some(
+                  (a) => a.syncStatus === 'offline' || a.syncStatus === 'auth_error',
+                ) && (
+                  <span
+                    title="有账号离线或需要重新核对"
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      accounts.some((a) => a.syncStatus === 'auth_error')
+                        ? 'bg-rose-500'
+                        : 'bg-amber-500'
+                    }`}
+                  />
+                )}
+              {accountsSectionCollapsed && totalUnread > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-black/8 dark:bg-white/12 text-zinc-700 dark:text-zinc-200 tabular-nums shrink-0">
+                  {totalUnread}
+                </span>
+              )}
+            </button>
             <button
               type="button"
               onClick={onOpenAddAccount}
               title="添加邮箱账号"
-              className="p-1 rounded-md hover:bg-black/8 dark:hover:bg-white/10 text-zinc-500 dark:text-zinc-300 cursor-pointer"
+              className="p-1 rounded-md hover:bg-black/8 dark:hover:bg-white/10 text-zinc-500 dark:text-zinc-300 cursor-pointer shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
 
+          {!accountsSectionCollapsed && (
           <div className="space-y-1">
             {accounts.length === 0 ? (
               <div className="px-2.5 py-2 text-[11px] text-zinc-400 dark:text-zinc-500 leading-relaxed">
@@ -664,6 +716,7 @@ export function AccountSidebar({
               })
             )}
           </div>
+          )}
         </section>
       </div>
 

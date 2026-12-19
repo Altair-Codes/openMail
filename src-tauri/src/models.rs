@@ -268,6 +268,8 @@ pub struct AppSettings {
     pub gmail_client_id_configured: bool,
     pub gmail_client_id_preview: Option<String>,
     pub vault_pin_configured: bool,
+    pub auto_load_remote_images: bool,
+    pub default_send_account_id: Option<String>,
     pub category_order: Vec<String>,
 }
 
@@ -283,6 +285,8 @@ impl Default for AppSettings {
             gmail_client_id_configured: false,
             gmail_client_id_preview: None,
             vault_pin_configured: false,
+            auto_load_remote_images: false,
+            default_send_account_id: None,
             category_order: default_category_order(),
         }
     }

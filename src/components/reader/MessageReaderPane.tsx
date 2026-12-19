@@ -49,6 +49,8 @@ export function MessageReaderPane({
     detailLoading,
     allowRemoteImagesByMsgId,
     allowRemoteImagesForMessage,
+    revokeRemoteImagesForMessage,
+    updateSettings,
     toggleMessageUnread,
     toggleMessageFlagged,
     moveMessage,
@@ -69,8 +71,22 @@ export function MessageReaderPane({
   }, [settings.theme]);
 
   const allowRemote = selectedMessageDetail
-    ? Boolean(allowRemoteImagesByMsgId[selectedMessageDetail.id])
+    ? settings.autoLoadRemoteImages || Boolean(allowRemoteImagesByMsgId[selectedMessageDetail.id])
     : false;
+
+  const handleToggleAutoLoadImages = () => {
+    if (!selectedMessageDetail) return;
+    const next = !settings.autoLoadRemoteImages;
+    if (!next) {
+      revokeRemoteImagesForMessage(selectedMessageDetail.id);
+    }
+    void updateSettings({ autoLoadRemoteImages: next });
+    showToast(
+      next
+        ? '已开启自动经本地代理安全加载远程图片'
+        : '已关闭自动加载，后续将默认拦截远程图片',
+    );
+  };
 
   const sanitized = useMemo(() => {
     if (!selectedMessageDetail) return null;
@@ -347,21 +363,53 @@ export function MessageReaderPane({
             <div className="flex items-center gap-2 min-w-0">
               <ShieldCheck className="w-4 h-4 shrink-0" />
               <span className="truncate">
-                {allowRemote
-                  ? `已通过 mail-img:// 本地代理安全加载远程图片（剥离 Referer/Cookie/UA，已拦截 ${sanitized.blockedTrackerCount} 个追踪像素）`
-                  : `已默认阻止 ${sanitized.blockedRemoteCount} 张远程图片与 ${sanitized.blockedTrackerCount} 个疑似 1×1 追踪像素`}
+                {settings.autoLoadRemoteImages
+                  ? `已开启自动代理安全加载（剥离 Referer/Cookie/UA，已拦截 ${sanitized.blockedTrackerCount} 个追踪像素）`
+                  : allowRemote
+                    ? `已通过 mail-img:// 本地代理安全加载远程图片（剥离 Referer/Cookie/UA，已拦截 ${sanitized.blockedTrackerCount} 个追踪像素）`
+                    : `已默认阻止 ${sanitized.blockedRemoteCount} 张远程图片与 ${sanitized.blockedTrackerCount} 个疑似 1×1 追踪像素`}
               </span>
             </div>
-            {!allowRemote && (
+            <div className="flex items-center gap-2.5 shrink-0">
+              {!allowRemote && (
+                <button
+                  type="button"
+                  onClick={() => allowRemoteImagesForMessage(selectedMessageDetail.id)}
+                  className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#007aff] hover:bg-[#0066d6] text-white font-medium transition cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>经本地代理安全加载</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => allowRemoteImagesForMessage(selectedMessageDetail.id)}
-                className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#007aff] hover:bg-[#0066d6] text-white font-medium transition cursor-pointer"
+                role="switch"
+                aria-checked={settings.autoLoadRemoteImages}
+                aria-label="自动经本地代理安全加载远程图片"
+                title={
+                  settings.autoLoadRemoteImages
+                    ? '关闭后恢复默认拦截远程图片'
+                    : '开启后打开邮件自动经本地代理安全加载图片'
+                }
+                onClick={handleToggleAutoLoadImages}
+                className="inline-flex items-center gap-1.5 cursor-pointer select-none"
               >
-                <Eye className="w-3.5 h-3.5" />
-                <span>经本地代理安全加载</span>
+                <span className="text-[11px] font-medium opacity-90">自动加载</span>
+                <span
+                  className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                    settings.autoLoadRemoteImages
+                      ? 'bg-emerald-600'
+                      : 'bg-zinc-400/60 dark:bg-zinc-600'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                      settings.autoLoadRemoteImages ? 'translate-x-3.5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </span>
               </button>
-            )}
+            </div>
           </div>
         )}
 

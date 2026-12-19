@@ -676,7 +676,9 @@ export function MessageListPane({
                         ? 'bg-[#007aff]/10 dark:bg-[#007aff]/20 border-[#007aff]/40 text-zinc-900 dark:text-zinc-100'
                         : selected && !selectionMode
                           ? 'bg-[#007aff] text-white border-transparent shadow-sm'
-                          : 'bg-transparent hover:bg-black/4 dark:hover:bg-white/6 border-transparent border-b-black/5 dark:border-b-white/5 text-zinc-900 dark:text-zinc-100'
+                          : msg.isUnread
+                            ? 'bg-[#007aff]/[0.06] dark:bg-[#007aff]/[0.12] hover:bg-[#007aff]/[0.10] dark:hover:bg-[#007aff]/[0.18] border-transparent border-l-[3px] border-l-[#007aff] text-zinc-950 dark:text-white'
+                            : 'bg-transparent hover:bg-black/4 dark:hover:bg-white/6 border-transparent border-b-black/5 dark:border-b-white/5 text-zinc-700 dark:text-zinc-300'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -687,28 +689,25 @@ export function MessageListPane({
                           ) : (
                             <Square className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                           ))}
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            msg.isUnread
-                              ? selected && !selectionMode
-                                ? 'bg-white'
-                                : 'bg-[#007aff]'
-                              : 'bg-transparent'
-                          }`}
-                        />
                         {acc && (
                           <span
-                            className="w-1.5 h-3 rounded-full shrink-0"
+                            className="w-1.5 h-3.5 rounded-full shrink-0"
                             style={{
                               backgroundColor:
                                 selected && !selectionMode ? '#ffffff' : acc.colorHex,
                             }}
-                            title={acc.email}
+                            title={`账号：${acc.email}`}
                           />
                         )}
                         <span
                           className={`text-[13px] truncate ${
-                            msg.isUnread ? 'font-semibold' : 'font-medium'
+                            selected && !selectionMode
+                              ? msg.isUnread
+                                ? 'font-bold text-white'
+                                : 'font-medium text-white'
+                              : msg.isUnread
+                                ? 'font-bold text-zinc-950 dark:text-white'
+                                : 'font-medium text-zinc-600 dark:text-zinc-400'
                           }`}
                         >
                           {msg.senderName || msg.senderEmail}
@@ -716,6 +715,17 @@ export function MessageListPane({
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        {msg.isUnread && (
+                          <span
+                            className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold leading-tight shrink-0 ${
+                              selected && !selectionMode
+                                ? 'bg-white/25 text-white'
+                                : 'bg-[#007aff]/15 text-[#007aff] dark:bg-sky-400/20 dark:text-sky-300'
+                            }`}
+                          >
+                            未读
+                          </span>
+                        )}
                         {msg.hasAttachments && (
                           <Paperclip
                             className={`w-3 h-3 ${
@@ -736,7 +746,9 @@ export function MessageListPane({
                           className={`text-[11px] tabular-nums ${
                             selected && !selectionMode
                               ? 'text-white/85'
-                              : 'text-zinc-400 dark:text-zinc-500'
+                              : msg.isUnread
+                                ? 'font-semibold text-[#007aff] dark:text-sky-400'
+                                : 'text-zinc-400 dark:text-zinc-500'
                           }`}
                         >
                           {formatRelativeTime(msg.receivedAt)}
@@ -745,19 +757,21 @@ export function MessageListPane({
                     </div>
 
                     <div
-                      className={`text-[12.5px] truncate pl-3.5 ${
+                      className={`text-[12.5px] truncate pl-3 ${
                         msg.isUnread ? 'font-semibold' : 'font-normal'
                       } ${
                         selected && !selectionMode
                           ? 'text-white'
-                          : 'text-zinc-800 dark:text-zinc-200'
+                          : msg.isUnread
+                            ? 'text-zinc-900 dark:text-zinc-100'
+                            : 'text-zinc-600 dark:text-zinc-400'
                       }`}
                     >
                       {msg.subject}
                     </div>
 
                     <div
-                      className={`text-[11.5px] truncate pl-3.5 ${
+                      className={`text-[11.5px] truncate pl-3 ${
                         selected && !selectionMode
                           ? 'text-white/80'
                           : 'text-zinc-500 dark:text-zinc-400'

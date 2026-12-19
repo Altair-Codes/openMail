@@ -209,6 +209,8 @@ export interface AppSettings {
   gmailClientIdConfigured: boolean;
   gmailClientIdPreview: string | null;
   vaultPinConfigured: boolean;
+  autoLoadRemoteImages: boolean;
+  defaultSendAccountId: string | null;
   categoryOrder: MessageCategory[];
 }
 

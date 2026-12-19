@@ -51,6 +51,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   gmailClientIdConfigured: false,
   gmailClientIdPreview: null,
   vaultPinConfigured: false,
+  autoLoadRemoteImages: false,
+  defaultSendAccountId: null,
   categoryOrder: [...DEFAULT_CATEGORY_ORDER],
 };
 

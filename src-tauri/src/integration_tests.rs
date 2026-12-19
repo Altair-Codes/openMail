@@ -1936,3 +1936,38 @@ fn vault_pin_protects_and_reveals_stored_account_password() {
     vault.delete_vault_pin().unwrap();
     assert!(vault.load_vault_pin().unwrap().is_none());
 }
+
+#[test]
+fn app_settings_persists_auto_load_remote_images_and_defaults_legacy_json() {
+    use crate::models::AppSettings;
+
+    // Legacy JSON without autoLoadRemoteImages must default to false
+    let legacy: AppSettings = serde_json::from_str(
+        r#"{"theme":"light","sidebarWidth":268,"listWidth":376}"#,
+    )
+    .unwrap();
+    assert!(!legacy.auto_load_remote_images);
+    assert_eq!(legacy.default_send_account_id, None);
+
+    let dir = temp_test_dir("settings-remote-img");
+    let db_path = dir.join("mail.db");
+    let vault = MemoryVault::new();
+    let master = vault.get_or_create_master_key().unwrap();
+    let db = Database::open_encrypted(&db_path, &master).unwrap();
+
+    let initial = db.load_app_settings().unwrap();
+    assert!(!initial.auto_load_remote_images);
+    assert_eq!(initial.default_send_account_id, None);
+
+    let mut next = AppSettings::default();
+    next.auto_load_remote_images = true;
+    next.default_send_account_id = Some("acc-163".to_string());
+    db.save_app_settings(&next).unwrap();
+
+    let reloaded = db.load_app_settings().unwrap();
+    assert!(reloaded.auto_load_remote_images);
+    assert_eq!(reloaded.default_send_account_id.as_deref(), Some("acc-163"));
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

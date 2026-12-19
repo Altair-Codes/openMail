@@ -62,7 +62,12 @@ export function ComposeWindow() {
       setAccounts(list);
 
       let chosen =
-        list.find((a) => a.id === initialAccountId) ?? list[0] ?? null;
+        list.find((a) => a.id === initialAccountId) ??
+        (s.defaultSendAccountId
+          ? list.find((a) => a.id === s.defaultSendAccountId)
+          : undefined) ??
+        list[0] ??
+        null;
 
       if (replyToId) {
         try {
@@ -279,7 +284,8 @@ export function ComposeWindow() {
               ) : (
                 accounts.map((acc, idx) => (
                   <option key={acc.id} value={acc.id}>
-                    [{idx < 9 ? `Alt+${idx + 1}` : idx + 1}] {acc.displayName} &lt;{acc.email}&gt; (
+                    [{idx < 9 ? `Alt+${idx + 1}` : idx + 1}]
+                    {settings?.defaultSendAccountId === acc.id ? ' [默认]' : ''} {acc.displayName} &lt;{acc.email}&gt; (
                     {acc.smtpHost}:{acc.smtpPort})
                   </option>
                 ))
@@ -313,6 +319,17 @@ export function ComposeWindow() {
               >
                 <span className="font-mono opacity-75">Alt+{idx + 1}</span>
                 <span className="truncate max-w-[110px]">{acc.displayName}</span>
+                {settings?.defaultSendAccountId === acc.id && (
+                  <span
+                    className={`px-1 rounded text-[9.5px] leading-tight ${
+                      active
+                        ? 'bg-white/25 text-white'
+                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    默认
+                  </span>
+                )}
               </button>
             );
           })}

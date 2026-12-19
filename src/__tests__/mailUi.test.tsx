@@ -6,6 +6,7 @@ import { TitleBar } from '../components/layout/TitleBar';
 import { MessageListPane } from '../components/list/MessageListPane';
 import { AccountWizardModal } from '../components/modals/AccountWizardModal';
 import { SettingsModal } from '../components/modals/SettingsModal';
+import { MessageReaderPane } from '../components/reader/MessageReaderPane';
 import { AccountSidebar } from '../components/sidebar/AccountSidebar';
 import { mailApi } from '../services/mailApi';
 import { useMailStore } from '../stores/useMailStore';
@@ -830,6 +831,196 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     fireEvent.click(screen.getByRole('button', { name: '解锁查看' }));
     await waitFor(() => {
       expect(screen.getByTestId('revealed-account-password')).toBeInTheDocument();
+    });
+  });
+
+  it('toggles autoLoadRemoteImages from MessageReaderPane banner and syncs with SettingsModal', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+    useMailStore.setState((s) => ({
+      settings: { ...s.settings, autoLoadRemoteImages: false },
+    }));
+
+    const baseMsg = useMailStore.getState().messages[0];
+    const msgA = {
+      id: 'msg-img-a',
+      accountId: baseMsg.accountId,
+      folderRole: 'inbox' as const,
+      uid: 901,
+      messageId: '<a@example.com>',
+      threadId: null,
+      category: 'updates' as const,
+      senderName: 'Gemini',
+      senderEmail: 'noreply@google.com',
+      recipients: [{ name: 'Me', email: 'me@example.com' }],
+      subject: 'Remote Image A',
+      snippet: 'Preview A',
+      receivedAt: 1700000000,
+      isUnread: true,
+      isFlagged: false,
+      hasAttachments: false,
+      bodyText: 'hello A',
+      bodyHtml:
+        '<p>Hello</p><img src="https://example.com/banner-a.png" alt="bannerA" /><img src="https://example.com/track.gif" width="1" height="1" />',
+      attachments: [],
+    };
+    const msgB = {
+      ...msgA,
+      id: 'msg-img-b',
+      uid: 902,
+      subject: 'Remote Image B',
+      bodyHtml: '<p>World</p><img src="https://example.com/banner-b.png" alt="bannerB" />',
+    };
+
+    useMailStore.setState({ selectedMessageDetail: msgA });
+    const { rerender } = render(<MessageReaderPane />);
+
+    // Default blocked state
+    const toggleBtn = screen.getByRole('switch', {
+      name: '自动经本地代理安全加载远程图片',
+    });
+    expect(toggleBtn).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('button', { name: '经本地代理安全加载' })).toBeInTheDocument();
+    const iframeA = screen.getByTitle('mail-body-msg-img-a') as HTMLIFrameElement;
+    expect(iframeA.srcdoc).toContain('data-blocked-remote="1"');
+
+    // Enable auto-load -> immediately loads remote image while keeping tracker hidden
+    fireEvent.click(toggleBtn);
+    await waitFor(() => {
+      expect(useMailStore.getState().settings.autoLoadRemoteImages).toBe(true);
+      expect(toggleBtn).toHaveAttribute('aria-checked', 'true');
+      expect(screen.queryByRole('button', { name: '经本地代理安全加载' })).not.toBeInTheDocument();
+    });
+    expect(iframeA.srcdoc).toContain('banner-a.png');
+    expect(iframeA.srcdoc).toContain('display:none !important');
+
+    // Switching to another message auto-loads immediately without clicking
+    useMailStore.setState({ selectedMessageDetail: msgB });
+    rerender(<MessageReaderPane />);
+    const iframeB = screen.getByTitle('mail-body-msg-img-b') as HTMLIFrameElement;
+    expect(iframeB.srcdoc).toContain('banner-b.png');
+    expect(iframeB.srcdoc).not.toContain('data-blocked-remote="1"');
+
+    // SettingsModal checkbox reflects enabled state
+    const { unmount: unmountSettings } = render(
+      <SettingsModal open initialAccount={null} onClose={() => {}} />,
+    );
+    const settingsCheckbox = screen.getByRole('checkbox', {
+      name: /自动经本地代理安全加载远程图片/,
+    }) as HTMLInputElement;
+    expect(settingsCheckbox.checked).toBe(true);
+    unmountSettings();
+
+    // Disable auto-load -> immediately reverts to blocked state
+    fireEvent.click(
+      screen.getByRole('switch', { name: '自动经本地代理安全加载远程图片' }),
+    );
+    await waitFor(() => {
+      expect(useMailStore.getState().settings.autoLoadRemoteImages).toBe(false);
+    });
+    expect(iframeB.srcdoc).toContain('data-blocked-remote="1"');
+  });
+
+  it('shows clear unread badge in MessageListPane and supports collapsing accounts section in AccountSidebar', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    const accounts = useMailStore.getState().accounts;
+    const msgs = useMailStore.getState().messages;
+    const unreadCount = msgs.filter((m) => m.isUnread).length;
+    expect(unreadCount).toBeGreaterThan(0);
+
+    // jsdom reports clientHeight/clientWidth as 0; stub them so @tanstack/react-virtual renders rows
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 });
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, value: 376 });
+
+    try {
+      const { unmount } = render(<MessageListPane width={376} />);
+      await waitFor(() => {
+        // Filter button also says "未读", so unread rows add extra badge nodes
+        expect(screen.getAllByText('未读').length).toBeGreaterThan(1);
+      });
+      // Mark all messages read in store -> only the filter toggle text "未读" remains
+      useMailStore.setState({
+        messages: msgs.map((m) => ({ ...m, isUnread: false })),
+      });
+      await waitFor(() => {
+        expect(screen.getAllByText('未读')).toHaveLength(1);
+      });
+      unmount();
+    } finally {
+      if (origClientHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight);
+      }
+      if (origClientWidth) {
+        Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
+      }
+    }
+
+    // Collapsible 邮箱账号 (N) section in AccountSidebar
+    render(
+      <AccountSidebar
+        width={260}
+        onOpenAddAccount={() => {}}
+        onSelectAccountSettings={() => {}}
+      />,
+    );
+    const collapseBtn = screen.getByRole('button', { name: '收起邮箱账号列表' });
+    expect(collapseBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(accounts[0].email)).toBeInTheDocument();
+
+    fireEvent.click(collapseBtn);
+    const expandBtn = screen.getByRole('button', { name: '展开邮箱账号列表' });
+    expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText(accounts[0].email)).not.toBeInTheDocument();
+
+    fireEvent.click(expandBtn);
+    expect(screen.getByText(accounts[0].email)).toBeInTheDocument();
+  });
+
+  it('supports configuring default send account and picking sender from TitleBar compose dropdown', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+
+    const accounts = useMailStore.getState().accounts;
+    expect(accounts.length).toBeGreaterThanOrEqual(2);
+    const second = accounts[1];
+    const openComposeSpy = vi.spyOn(mailApi, 'windowOpenCompose').mockResolvedValue(undefined);
+
+    // 1. Set default send account from SettingsModal
+    const { unmount: unmountSettings } = render(
+      <SettingsModal open initialAccount={null} onClose={() => {}} />,
+    );
+    const defaultSelect = screen.getByLabelText('默认发信邮箱') as HTMLSelectElement;
+    fireEvent.change(defaultSelect, { target: { value: second.id } });
+    await waitFor(() => {
+      expect(useMailStore.getState().settings.defaultSendAccountId).toBe(second.id);
+    });
+    unmountSettings();
+
+    // 2. TitleBar split compose dropdown shows 默认 badge and opens compose with chosen account
+    useMailStore.setState({ selectedAccountId: null });
+    const { unmount: unmountBar } = render(
+      <TitleBar onOpenSettings={() => {}} onOpenAddAccount={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '写邮件' }));
+    expect(openComposeSpy).toHaveBeenCalledWith('new', null, second.id);
+
+    fireEvent.click(screen.getByRole('button', { name: '选择发件邮箱撰写新邮件' }));
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    expect(screen.getByText('默认')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: new RegExp(accounts[0].email) }));
+    expect(openComposeSpy).toHaveBeenCalledWith('new', null, accounts[0].id);
+    unmountBar();
+    openComposeSpy.mockRestore();
+
+    // 3. ComposeWindow with no accountId param selects the default send account
+    render(<ComposeWindow />);
+    await waitFor(() => {
+      const senderSelect = screen.getByLabelText('发件账号') as HTMLSelectElement;
+      expect(senderSelect.value).toBe(second.id);
     });
   });
 });

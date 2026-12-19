@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Archive,
   ArrowDownToLine,
+  ChevronDown,
   Flag,
   Forward,
   Minus,
@@ -49,9 +50,24 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount }: TitleBarProps) {
   } = useMailStore();
 
   const [isMaximized, setIsMaximized] = useState(false);
+  const [composeMenuOpen, setComposeMenuOpen] = useState(false);
   const showWinControls = isWindowsRuntime() || settings.previewWin11Controls;
   const hasAccounts = accounts.length > 0;
   const isDark = resolveEffectiveDark(settings.theme);
+
+  useEffect(() => {
+    if (!composeMenuOpen) return;
+    const closeMenu = () => setComposeMenuOpen(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeMenu();
+    };
+    window.addEventListener('pointerdown', closeMenu);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', closeMenu);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [composeMenuOpen]);
 
   const handleMinimize = async () => {
     if (!isTauriEnvironment()) return;
@@ -82,16 +98,83 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount }: TitleBarProps) {
     >
       {/* Left: Compose / Sync / Demo badge */}
       <div className="flex items-center gap-1.5" data-tauri-drag-region>
-        <button
-          type="button"
-          disabled={!hasAccounts}
-          onClick={() => void mailApi.windowOpenCompose('new', null, selectedAccountId)}
-          title={hasAccounts ? '撰写新邮件 (支持 Alt+1~9 切换发件账号)' : '请先添加邮箱账号'}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#007aff] hover:bg-[#0066d6] disabled:opacity-45 text-white text-xs font-medium shadow-xs transition cursor-pointer"
-        >
-          <PenSquare className="w-3.5 h-3.5" />
-          <span>写邮件</span>
-        </button>
+        <div className="relative flex items-center">
+          <button
+            type="button"
+            disabled={!hasAccounts}
+            onClick={() =>
+              void mailApi.windowOpenCompose(
+                'new',
+                null,
+                selectedAccountId ?? settings.defaultSendAccountId,
+              )
+            }
+            title={hasAccounts ? '撰写新邮件 (支持 Alt+1~9 切换发件账号)' : '请先添加邮箱账号'}
+            className={`flex items-center gap-1.5 pl-2.5 pr-2 py-1.5 bg-[#007aff] hover:bg-[#0066d6] disabled:opacity-45 text-white text-xs font-medium shadow-xs transition cursor-pointer ${
+              hasAccounts ? 'rounded-l-lg' : 'rounded-lg pr-2.5'
+            }`}
+          >
+            <PenSquare className="w-3.5 h-3.5" />
+            <span>写邮件</span>
+          </button>
+          {hasAccounts && (
+            <button
+              type="button"
+              aria-label="选择发件邮箱撰写新邮件"
+              aria-expanded={composeMenuOpen}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => setComposeMenuOpen((v) => !v)}
+              title="选择发件邮箱"
+              className="flex items-center justify-center px-1.5 py-1.5 self-stretch rounded-r-lg bg-[#007aff] hover:bg-[#0066d6] border-l border-white/20 text-white shadow-xs transition cursor-pointer"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {composeMenuOpen && hasAccounts && (
+            <div
+              role="menu"
+              onPointerDown={(e) => e.stopPropagation()}
+              className="absolute left-0 top-full mt-1.5 z-50 w-64 py-1.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-black/10 dark:border-white/12 shadow-2xl text-xs text-zinc-800 dark:text-zinc-100"
+            >
+              <div className="px-3 py-1 text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400 border-b border-black/6 dark:border-white/8 mb-1">
+                选择发件邮箱撰写
+              </div>
+              <div className="max-h-64 overflow-y-auto mac-scrollbar">
+                {accounts.map((acc) => {
+                  const isDefault = settings.defaultSendAccountId === acc.id;
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setComposeMenuOpen(false);
+                        void mailApi.windowOpenCompose('new', null, acc.id);
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[#007aff] hover:text-white transition text-left cursor-pointer group"
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: acc.colorHex }}
+                      />
+                      <span className="flex-1 min-w-0">
+                        <span className="block font-medium truncate">{acc.displayName}</span>
+                        <span className="block text-[10.5px] text-zinc-500 dark:text-zinc-400 group-hover:text-white/80 truncate">
+                          {acc.email}
+                        </span>
+                      </span>
+                      {isDefault && (
+                        <span className="px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 group-hover:bg-white/25 group-hover:text-white shrink-0">
+                          默认
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
 
         {hasAccounts && (
           <button

@@ -116,7 +116,12 @@ export default function App() {
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        void mailApi.windowOpenCompose('new', null, useMailStore.getState().selectedAccountId);
+        const state = useMailStore.getState();
+        void mailApi.windowOpenCompose(
+          'new',
+          null,
+          state.selectedAccountId ?? state.settings.defaultSendAccountId,
+        );
         return;
       }
 

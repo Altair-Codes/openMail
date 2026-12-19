@@ -413,6 +413,9 @@ export function SettingsModal({
       return;
     }
     await mailApi.accountDelete(activeAccount.id, settings.demoMode);
+    if (settings.defaultSendAccountId === activeAccount.id) {
+      await updateSettings({ defaultSendAccountId: null });
+    }
     setConfirmDelete(false);
     loadedFormKeyRef.current = null;
     await refreshData();
@@ -569,18 +572,46 @@ export function SettingsModal({
                             {activeAccount.smtpHost}:{activeAccount.smtpPort}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteAccount()}
-                          className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
-                            confirmDelete
-                              ? 'bg-rose-600 text-white'
-                              : 'text-rose-600 hover:bg-rose-500/12'
-                          }`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>{confirmDelete ? '确认移除？' : '移除账号'}</span>
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const isDefault = settings.defaultSendAccountId === activeAccount.id;
+                              void updateSettings({
+                                defaultSendAccountId: isDefault ? null : activeAccount.id,
+                              });
+                              showToast(
+                                isDefault
+                                  ? '已取消默认发信邮箱（恢复自动选择）'
+                                  : `已将 ${activeAccount.email} 设为默认发信邮箱`,
+                              );
+                            }}
+                            className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+                              settings.defaultSendAccountId === activeAccount.id
+                                ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                                : 'border-black/10 dark:border-white/12 text-zinc-600 dark:text-zinc-300 hover:border-[#007aff]/50 hover:text-[#007aff]'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>
+                              {settings.defaultSendAccountId === activeAccount.id
+                                ? '默认发信邮箱'
+                                : '设为默认发信'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteAccount()}
+                            className={`flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                              confirmDelete
+                                ? 'bg-rose-600 text-white'
+                                : 'text-rose-600 hover:bg-rose-500/12'
+                            }`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>{confirmDelete ? '确认移除？' : '移除账号'}</span>
+                          </button>
+                        </div>
                       </div>
 
                       {/* Real-time diagnosis card */}
@@ -1253,6 +1284,53 @@ export function SettingsModal({
                   }
                 />
               </label>
+
+              <label className="flex items-center justify-between gap-4 p-3 rounded-xl border border-black/8 dark:border-white/10 cursor-pointer">
+                <div>
+                  <div className="font-medium">自动经本地代理安全加载远程图片</div>
+                  <div className="text-zinc-500 mt-0.5">
+                    开启后打开邮件时直接经本地隐私代理加载远程图片（仍剥离 Referer/Cookie 并拦截 1×1 追踪像素）；关闭则每封邮件手动按需加载
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.autoLoadRemoteImages}
+                  onChange={(e) =>
+                    void updateSettings({ autoLoadRemoteImages: e.target.checked })
+                  }
+                />
+              </label>
+
+              <div className="p-3 rounded-xl border border-black/8 dark:border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-medium">默认发信邮箱</div>
+                  <div className="text-zinc-500 mt-0.5">
+                    点击「写邮件」或按 Ctrl/Cmd+N 时优先使用该账号发信；写信窗口内也可随时下拉或 Alt+1~9 切换
+                  </div>
+                </div>
+                <select
+                  aria-label="默认发信邮箱"
+                  value={settings.defaultSendAccountId ?? ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value || null;
+                    void updateSettings({ defaultSendAccountId: nextId });
+                    const picked = accounts.find((a) => a.id === nextId);
+                    showToast(
+                      picked
+                        ? `已将 ${picked.email} 设为默认发信邮箱`
+                        : '已恢复自动选择默认发信邮箱',
+                    );
+                  }}
+                  className="h-8 px-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-900 text-xs sm:max-w-[230px] shrink-0"
+                >
+                  <option value="">自动（优先首个绑定账号）</option>
+                  {accounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.displayName} ({acc.email})
+                    </option>
+                  ))}
+                </select>
+              </div>
 
               <label className="flex items-center justify-between p-3 rounded-xl border border-black/8 dark:border-white/10 cursor-pointer">
                 <div>

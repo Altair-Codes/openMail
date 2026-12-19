@@ -82,6 +82,7 @@ interface MailState {
   runSearch: (keyword: string) => Promise<void>;
   clearSearch: () => void;
   allowRemoteImagesForMessage: (id: string) => void;
+  revokeRemoteImagesForMessage: (id: string) => void;
   setPaneWidths: (sidebarWidth: number, listWidth: number) => void;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   setThemeWithTransition: (theme: AppSettings['theme']) => Promise<void>;
@@ -141,6 +142,8 @@ export const useMailStore = create<MailState>((set, get) => ({
     gmailClientIdConfigured: false,
     gmailClientIdPreview: null,
     vaultPinConfigured: false,
+    autoLoadRemoteImages: false,
+    defaultSendAccountId: null,
     categoryOrder: ['primary', 'transactions', 'updates', 'promotions'],
   },
   accounts: [],
@@ -560,6 +563,15 @@ export const useMailStore = create<MailState>((set, get) => ({
     set((state) => ({
       allowRemoteImagesByMsgId: { ...state.allowRemoteImagesByMsgId, [id]: true },
     }));
+  },
+
+  revokeRemoteImagesForMessage: (id) => {
+    set((state) => {
+      if (!(id in state.allowRemoteImagesByMsgId)) return state;
+      const next = { ...state.allowRemoteImagesByMsgId };
+      delete next[id];
+      return { allowRemoteImagesByMsgId: next };
+    });
   },
 
   setPaneWidths: (sidebarWidth, listWidth) => {

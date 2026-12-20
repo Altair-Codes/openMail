@@ -369,6 +369,25 @@ pub struct AiComposeDraft {
     pub model: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTranslateInput {
+    pub message_id: String,
+    pub target_lang: String,
+    pub provider_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTranslateResult {
+    pub message_id: String,
+    pub target_lang: String,
+    pub translated_subject: String,
+    pub translated_body: String,
+    pub provider_name: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {

@@ -7,6 +7,8 @@ import type {
   AiDigestInput,
   AiDigestReport,
   AiTestResult,
+  AiTranslateInput,
+  AiTranslateResult,
   AppPasswordAccountInput,
   AppSettings,
   AuthStatusEventPayload,
@@ -858,6 +860,13 @@ export const mailApi = {
       throw new Error('请在桌面客户端中使用 AI 功能');
     }
     return invoke<AiComposeDraft>('ai_compose_draft', { payload });
+  },
+
+  async aiTranslateMessage(payload: AiTranslateInput): Promise<AiTranslateResult> {
+    if (!isTauriEnvironment()) {
+      throw new Error('请在桌面客户端中使用 AI 功能');
+    }
+    return invoke<AiTranslateResult>('ai_translate_message', { payload });
   },
 
   resetDemoSandbox() {

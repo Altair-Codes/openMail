@@ -9,7 +9,8 @@ use crate::error::{AppError, AppResult};
 use crate::mail::proxy_dial::apply_proxy_to_reqwest_builder;
 use crate::models::{
     AiComposeDraft, AiComposeInput, AiDigestActionItem, AiDigestCategoryCard, AiDigestHighlight,
-    AiDigestInput, AiDigestReport, AiProviderConfig, AiTestResult, MessageSummary,
+    AiDigestInput, AiDigestReport, AiProviderConfig, AiTestResult, AiTranslateResult,
+    MessageSummary,
 };
 use crate::security::vault::VaultStore;
 
@@ -55,11 +56,18 @@ pub fn normalize_chat_completions_url(base_url: &str) -> AppResult<String> {
 
 /// Remove reasoning traces wrapped in `<think>...</think>` returned by reasoning models
 /// such as DeepSeek-R1, MiniMax-M series, or Qwen thinking variants.
+/// Also handles orphan closing `</think>` tags and unclosed `<think>` blocks safely using ASCII lowercase indices.
 pub fn strip_think_tags(raw: &str) -> String {
     let mut out = raw.to_string();
     loop {
         let low = out.to_ascii_lowercase();
         let Some(start) = low.find("<think>") else {
+            // Handle orphan closing tag where the opening tag was omitted by the gateway
+            if let Some(close_pos) = low.find("</think>") {
+                let end = close_pos + "</think>".len();
+                out.replace_range(0..end, "");
+                continue;
+            }
             break;
         };
         if let Some(rel_end) = low[start..].find("</think>") {
@@ -115,19 +123,40 @@ fn build_ai_http_client(proxy_url: Option<&str>, timeout_secs: u64) -> AppResult
         .map_err(|e| AppError::Network(format!("创建 AI HTTP 客户端失败: {e}")))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MiniMaxBaseResp {
+    status_code: Option<i64>,
+    status_msg: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OpenAiErrorBody {
+    message: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    base_resp: Option<MiniMaxBaseResp>,
+    error: Option<OpenAiErrorBody>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct ChatChoice {
     message: ChatMessageContent,
+    finish_reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct ChatMessageContent {
     content: Option<serde_json::Value>,
+    reasoning_content: Option<serde_json::Value>,
+    reasoning: Option<serde_json::Value>,
 }
 
 fn flatten_message_content(val: Option<serde_json::Value>) -> String {
@@ -146,7 +175,75 @@ fn flatten_message_content(val: Option<serde_json::Value>) -> String {
     }
 }
 
-pub async fn call_chat_completion(
+fn clamp_temperature(raw: f32) -> f32 {
+    // Some providers (e.g., MiniMax) strictly require temperature in (0.0, 1.0].
+    if raw <= 0.0 {
+        0.1
+    } else {
+        raw.min(1.0)
+    }
+}
+
+fn parse_chat_completion_payload(
+    provider_name: &str,
+    resp_text: &str,
+) -> AppResult<(String, String, Option<String>)> {
+    let parsed: ChatCompletionResponse = serde_json::from_str(resp_text).map_err(|e| {
+        let preview: String = resp_text.chars().take(200).collect();
+        AppError::Internal(format!("解析 {provider_name} 返回 JSON 失败 ({e}): {preview}"))
+    })?;
+
+    if let Some(base) = parsed.base_resp {
+        if let Some(code) = base.status_code {
+            if code != 0 {
+                let msg = base.status_msg.unwrap_or_else(|| "未知错误".to_string());
+                return Err(AppError::Network(format!(
+                    "{provider_name} 接口业务错误 (code={code})：{msg}"
+                )));
+            }
+        }
+    }
+
+    if let Some(err) = parsed.error {
+        if let Some(msg) = err.message.filter(|m| !m.trim().is_empty()) {
+            return Err(AppError::Network(format!(
+                "{provider_name} 接口返回错误：{msg}"
+            )));
+        }
+    }
+
+    let first = parsed.choices.into_iter().next();
+    let (raw_content, raw_reasoning, finish_reason) = match first {
+        Some(choice) => {
+            let content = flatten_message_content(choice.message.content);
+            let reasoning = {
+                let rc = flatten_message_content(choice.message.reasoning_content);
+                if !rc.trim().is_empty() {
+                    rc
+                } else {
+                    let r = flatten_message_content(choice.message.reasoning);
+                    if !r.trim().is_empty() {
+                        r
+                    } else if content.to_ascii_lowercase().contains("<think>") {
+                        content.trim().to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            (content, reasoning, choice.finish_reason)
+        }
+        None => (String::new(), String::new(), None),
+    };
+
+    Ok((
+        strip_think_tags(&raw_content),
+        raw_reasoning.trim().to_string(),
+        finish_reason,
+    ))
+}
+
+async fn execute_chat_completion_once(
     provider: &AiProviderConfig,
     api_key: &str,
     system_prompt: &str,
@@ -154,7 +251,7 @@ pub async fn call_chat_completion(
     temperature: f32,
     max_tokens: u32,
     timeout_secs: u64,
-) -> AppResult<String> {
+) -> AppResult<(String, String, Option<String>)> {
     let endpoint = normalize_chat_completions_url(&provider.base_url)?;
     if provider.model.trim().is_empty() {
         return Err(AppError::InvalidInput("AI 模型名称不能为空".to_string()));
@@ -174,7 +271,7 @@ pub async fn call_chat_completion(
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_prompt }
         ],
-        "temperature": temperature,
+        "temperature": clamp_temperature(temperature),
         "max_tokens": max_tokens,
         "stream": false
     });
@@ -218,23 +315,73 @@ pub async fn call_chat_completion(
         )));
     }
 
-    let parsed: ChatCompletionResponse = serde_json::from_str(&resp_text).map_err(|e| {
-        let preview: String = resp_text.chars().take(200).collect();
-        AppError::Internal(format!("解析 {} 返回 JSON 失败 ({e}): {preview}", provider.name))
-    })?;
+    parse_chat_completion_payload(&provider.name, &resp_text)
+}
 
-    let content = parsed
-        .choices
-        .into_iter()
-        .next()
-        .map(|c| flatten_message_content(c.message.content))
-        .unwrap_or_default();
+pub async fn call_chat_completion(
+    provider: &AiProviderConfig,
+    api_key: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    temperature: f32,
+    max_tokens: u32,
+    timeout_secs: u64,
+) -> AppResult<String> {
+    let (cleaned, reasoning, finish_reason) = execute_chat_completion_once(
+        provider,
+        api_key,
+        system_prompt,
+        user_prompt,
+        temperature,
+        max_tokens,
+        timeout_secs,
+    )
+    .await?;
 
-    let cleaned = strip_think_tags(&content);
-    if cleaned.is_empty() {
-        return Err(AppError::Internal(format!("{} 返回了空内容", provider.name)));
+    if !cleaned.is_empty() {
+        return Ok(cleaned);
     }
-    Ok(cleaned)
+
+    let truncated_or_thinking =
+        finish_reason.as_deref() == Some("length") || !reasoning.is_empty();
+
+    if truncated_or_thinking {
+        let retry_tokens = max_tokens.saturating_mul(2).clamp(2048, 8192);
+        let retry_system = format!("{system_prompt}\n请简短思考并直接输出最终结果，避免在输出前耗尽 token 预算。");
+        let (retry_cleaned, retry_reasoning, retry_finish) = execute_chat_completion_once(
+            provider,
+            api_key,
+            &retry_system,
+            user_prompt,
+            temperature,
+            retry_tokens,
+            timeout_secs.max(60),
+        )
+        .await?;
+
+        if !retry_cleaned.is_empty() {
+            return Ok(retry_cleaned);
+        }
+        if let Some(json_in_reasoning) = extract_json_object(&retry_reasoning) {
+            return Ok(json_in_reasoning);
+        }
+        if let Some(json_in_reasoning) = extract_json_object(&reasoning) {
+            return Ok(json_in_reasoning);
+        }
+        let reason_hint = retry_finish
+            .as_deref()
+            .or(finish_reason.as_deref())
+            .unwrap_or("empty");
+        return Err(AppError::Network(format!(
+            "{}（{}）在思考阶段耗尽了输出额度（finish_reason={reason_hint}），未能返回最终内容。建议缩小筛选范围（如选「今日」）或在「设置 → AI 助手」切换为响应更快的非深度思考模型。",
+            provider.name, provider.model
+        )));
+    }
+
+    Err(AppError::Network(format!(
+        "{}（{}）返回了空内容，请检查模型名称或稍后重试。",
+        provider.name, provider.model
+    )))
 }
 
 pub async fn test_ai_provider(
@@ -245,11 +392,11 @@ pub async fn test_ai_provider(
     let reply = call_chat_completion(
         provider,
         api_key,
-        "You are a connectivity test assistant. Reply briefly in Chinese.",
+        "You are a connectivity test assistant. Reply briefly in Chinese without lengthy reasoning.",
         "请只回复：连接正常",
-        0.0,
-        32,
-        25,
+        0.3,
+        512,
+        30,
     )
     .await?;
     let latency_ms = start.elapsed().as_millis() as u64;
@@ -461,9 +608,9 @@ pub async fn generate_mail_digest(
         return Ok(report);
     };
 
-    let mut lines = Vec::with_capacity(messages.len());
-    for (idx, m) in messages.iter().enumerate() {
-        let snippet: String = m.snippet.chars().take(120).collect();
+    let mut lines = Vec::with_capacity(messages.len().min(50));
+    for (idx, m) in messages.iter().take(50).enumerate() {
+        let snippet: String = m.snippet.chars().take(80).collect();
         let flag = if m.is_unread { "未读" } else { "已读" };
         lines.push(format!(
             "[{idx}] ({flag}|当前:{}) 发件人:{} | 主题:{} | 摘要:{}",
@@ -474,10 +621,11 @@ pub async fn generate_mail_digest(
         ));
     }
 
-    let system_prompt = "你是专业的中文邮件整理助手。请根据用户提供的邮件列表，输出一个严格的 JSON 对象，不要包含 Markdown 围栏或多余说明。JSON 结构为：{\"overview\":\"2-3句总体摘要\",\"category_summaries\":{\"primary\":\"主要邮件自然语言总结\",\"transactions\":\"交易邮件自然语言总结\",\"updates\":\"更新邮件自然语言总结\",\"promotions\":\"推广邮件自然语言总结\"},\"action_items\":[{\"index\":0,\"title\":\"简短待办标题\",\"detail\":\"一句话说明\"}],\"reclassifications\":[{\"index\":0,\"category\":\"primary|transactions|updates|promotions\"}]}。其中 action_items 最多 5 条，reclassifications 仅列出你认为当前分类明显不准的邮件。";
+    let system_prompt = "你是专业的中文邮件整理助手。请直接输出最终结果，无需冗长思考。请根据用户提供的邮件列表，输出一个严格的 JSON 对象，不要包含 Markdown 围栏或多余说明。JSON 结构为：{\"overview\":\"2-3句总体摘要\",\"category_summaries\":{\"primary\":\"主要邮件自然语言总结\",\"transactions\":\"交易邮件自然语言总结\",\"updates\":\"更新邮件自然语言总结\",\"promotions\":\"推广邮件自然语言总结\"},\"action_items\":[{\"index\":0,\"title\":\"简短待办标题\",\"detail\":\"一句话说明\"}],\"reclassifications\":[{\"index\":0,\"category\":\"primary|transactions|updates|promotions\"}]}。其中 action_items 最多 5 条，reclassifications 仅列出你认为当前分类明显不准的邮件。";
     let user_prompt = format!(
-        "范围：{range_label}，共 {} 封邮件（请保持简洁准确）：\n{}",
+        "范围：{range_label}，本地共 {} 封邮件（以下提供最新 {} 封供提炼，请保持简洁准确）：\n{}",
         messages.len(),
+        lines.len(),
         lines.join("\n")
     );
 
@@ -486,9 +634,9 @@ pub async fn generate_mail_digest(
         api_key.as_str(),
         system_prompt,
         &user_prompt,
-        0.2,
-        1200,
-        45,
+        0.3,
+        4096,
+        90,
     )
     .await
     {
@@ -621,9 +769,9 @@ pub async fn generate_ai_compose(
         api_key,
         system_prompt,
         &sections.join("\n\n"),
-        0.5,
-        1024,
-        45,
+        0.6,
+        2048,
+        60,
     )
     .await?;
 
@@ -668,6 +816,184 @@ pub async fn generate_ai_compose(
     })
 }
 
+fn strip_html_block_tag(raw: &str, tag_name: &str) -> String {
+    let open_pat = format!("<{tag_name}");
+    let close_pat = format!("</{tag_name}>");
+    let mut out = raw.to_string();
+    loop {
+        let low = out.to_ascii_lowercase();
+        let Some(start) = low.find(&open_pat) else {
+            break;
+        };
+        if let Some(rel_end) = low[start..].find(&close_pat) {
+            let end = start + rel_end + close_pat.len();
+            out.replace_range(start..end, "\n");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out
+}
+
+fn decode_basic_html_entities(text: &str) -> String {
+    text.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+/// Safely extract readable plain text from email HTML using ASCII-lowercase tag scans
+/// so UTF-8 multibyte indices can never panic.
+pub fn extract_readable_text_from_html(html: &str) -> String {
+    let cleaned = strip_html_block_tag(html, "script");
+    let cleaned = strip_html_block_tag(&cleaned, "style");
+
+    let mut out = String::with_capacity(cleaned.len());
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+
+    for ch in cleaned.chars() {
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let tag_low = tag_buf.trim().to_ascii_lowercase();
+                let name = tag_low
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if matches!(
+                    name,
+                    "br" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                        | "blockquote" | "section" | "article" | "header" | "footer"
+                ) {
+                    out.push('\n');
+                }
+                tag_buf.clear();
+            } else {
+                tag_buf.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+        } else {
+            out.push(ch);
+        }
+    }
+
+    let decoded = decode_basic_html_entities(&out);
+    let mut lines = Vec::new();
+    let mut last_blank = false;
+    for raw_line in decoded.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !last_blank && !lines.is_empty() {
+                lines.push(String::new());
+                last_blank = true;
+            }
+        } else {
+            lines.push(trimmed.to_string());
+            last_blank = false;
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn target_lang_label(code: &str) -> &'static str {
+    match code.trim() {
+        "en" => "English (英文)",
+        "ja" => "日本語 (日文)",
+        "ko" => "한국어 (韩文)",
+        _ => "简体中文",
+    }
+}
+
+#[derive(Deserialize)]
+struct AiTranslateJson {
+    subject: Option<String>,
+    body: Option<String>,
+}
+
+pub async fn generate_ai_translation(
+    provider: &AiProviderConfig,
+    api_key: &str,
+    message_id: &str,
+    subject: &str,
+    body_text: &str,
+    body_html: &str,
+    target_lang: &str,
+) -> AppResult<AiTranslateResult> {
+    let source_body = {
+        let plain = body_text.trim();
+        if !plain.is_empty() {
+            plain.to_string()
+        } else {
+            extract_readable_text_from_html(body_html)
+        }
+    };
+    let clipped_body: String = source_body.chars().take(8000).collect();
+    let truncated_note = if source_body.chars().count() > 8000 {
+        "\n\n（注：原邮件较长，已截取前 8000 字符供翻译）"
+    } else {
+        ""
+    };
+
+    let lang_name = target_lang_label(target_lang);
+    let system_prompt = format!(
+        "你是专业电子邮件翻译助手。请直接输出最终结果，无需冗长思考。将以下邮件主题和正文准确翻译为{lang_name}，保留原有分段结构，严禁篡改验证码、用户名、密码重置链接、URL、邮箱地址、订单号、金额与日期。严格只返回一个 JSON 对象：{{\"subject\":\"翻译后的主题\",\"body\":\"翻译后的纯文本正文\"}}，不要输出 Markdown 围栏或多余说明。"
+    );
+    let user_prompt = format!("主题：{subject}\n\n正文：\n{clipped_body}");
+
+    let raw = call_chat_completion(
+        provider,
+        api_key,
+        &system_prompt,
+        &user_prompt,
+        0.3,
+        4096,
+        75,
+    )
+    .await?;
+
+    let (translated_subject, mut translated_body) = if let Some(json_str) = extract_json_object(&raw)
+    {
+        if let Ok(parsed) = serde_json::from_str::<AiTranslateJson>(&json_str) {
+            let s = parsed
+                .subject
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| subject.to_string());
+            let b = parsed
+                .body
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| raw.clone());
+            (s, b)
+        } else {
+            (subject.to_string(), raw)
+        }
+    } else {
+        (subject.to_string(), raw)
+    };
+
+    if !truncated_note.is_empty() && !translated_body.contains("8000") {
+        translated_body.push_str(truncated_note);
+    }
+
+    Ok(AiTranslateResult {
+        message_id: message_id.to_string(),
+        target_lang: target_lang.trim().to_string(),
+        translated_subject,
+        translated_body,
+        provider_name: provider.name.clone(),
+        model: provider.model.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,7 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn strips_think_tags_and_extracts_json_object() {
+    fn strips_think_tags_including_orphan_close_and_extracts_json() {
         let raw = "<think>reasoning step 1</think>\n```json\n{\"subject\":\"会议确认\",\"body\":\"您好，...\"}\n```";
         assert_eq!(
             strip_think_tags(raw),
@@ -702,6 +1028,33 @@ mod tests {
         );
         let extracted = extract_json_object(raw).unwrap();
         assert_eq!(extracted, "{\"subject\":\"会议确认\",\"body\":\"您好，...\"}");
+
+        let orphan = "中文思考内容... </think>\n最终答复";
+        assert_eq!(strip_think_tags(orphan), "最终答复");
+    }
+
+    #[test]
+    fn parses_minimax_base_resp_error_and_reasoning_length_exhaustion() {
+        let biz_err = r#"{"base_resp":{"status_code":1004,"status_msg":"login fail"}}"#;
+        let err = parse_chat_completion_payload("MiniMax", biz_err).unwrap_err();
+        assert!(err.to_string().contains("1004"));
+        assert!(err.to_string().contains("login fail"));
+
+        let length_cut = r#"{"choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"let me analyze..."}}]}"#;
+        let (content, reasoning, finish) =
+            parse_chat_completion_payload("MiniMax", length_cut).unwrap();
+        assert!(content.is_empty());
+        assert_eq!(reasoning, "let me analyze...");
+        assert_eq!(finish.as_deref(), Some("length"));
+    }
+
+    #[test]
+    fn extracts_readable_text_from_email_html_safely() {
+        let html = "<div><style>.x{color:red}</style><script>alert(1)</script><p>Hello <b>RackNerd</b>!</p><p>Code: 123456 &amp; ok</p></div>";
+        assert_eq!(
+            extract_readable_text_from_html(html),
+            "Hello RackNerd!\n\nCode: 123456 & ok"
+        );
     }
 
     #[test]

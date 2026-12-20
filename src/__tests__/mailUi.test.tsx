@@ -33,6 +33,8 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       selectedMessageDetail: null,
       searchKeyword: '',
       searchResults: null,
+      syncing: false,
+      syncingAccountId: null,
       updateStatus: 'idle',
       availableUpdate: null,
       updateError: null,
@@ -1277,6 +1279,271 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     } finally {
       getSettingsSpy.mockRestore();
       composeSpy.mockRestore();
+    }
+  });
+
+  it('shows spinning refresh icon, scoped list overlay mask, and prevents duplicate triggers while syncing', async () => {
+    await useMailStore.getState().init();
+    await useMailStore.getState().setDemoMode(true);
+    const accounts = useMailStore.getState().accounts;
+    expect(accounts.length).toBeGreaterThan(0);
+
+    let resolveSync!: () => void;
+    const syncSpy = vi.spyOn(mailApi, 'accountSyncNow').mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSync = resolve;
+        }),
+    );
+
+    try {
+      render(
+        <div className="flex flex-col h-screen">
+          <TitleBar onOpenSettings={() => {}} onOpenAddAccount={() => {}} />
+          <div className="flex-1 min-h-0 flex">
+            <MessageListPane width={376} />
+          </div>
+        </div>,
+      );
+
+      const refreshBtn = screen.getByRole('button', { name: '刷新邮件' });
+      expect(refreshBtn).toBeEnabled();
+      expect(screen.queryByTestId('message-list-sync-overlay')).not.toBeInTheDocument();
+
+      fireEvent.click(refreshBtn);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('message-list-sync-overlay')).toBeInTheDocument();
+      });
+
+      const busyBtn = screen.getByRole('button', { name: '正在刷新邮件' });
+      expect(busyBtn).toBeDisabled();
+      expect(busyBtn).toHaveAttribute('aria-busy', 'true');
+      expect(busyBtn.querySelector('svg')?.className.baseVal ?? busyBtn.querySelector('svg')?.getAttribute('class')).toContain(
+        'animate-spin',
+      );
+      expect(screen.getByText('正在刷新邮件...')).toBeInTheDocument();
+      expect(screen.getByText(`全部 ${accounts.length} 个账号`)).toBeInTheDocument();
+
+      // Re-clicking or invoking syncNow while syncing must not trigger duplicate calls
+      fireEvent.click(busyBtn);
+      await useMailStore.getState().syncNow(null);
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+
+      resolveSync();
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('message-list-sync-overlay')).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: '刷新邮件' })).toBeEnabled();
+      });
+      const restoredBtn = screen.getByRole('button', { name: '刷新邮件' });
+      expect(restoredBtn.querySelector('svg')?.getAttribute('class') ?? '').not.toContain(
+        'animate-spin',
+      );
+      expect(useMailStore.getState().toast).toBe('同步完成 · 已是最新');
+    } finally {
+      syncSpy.mockRestore();
+    }
+  });
+
+  it('shows waiting overlay and disables range switch while generating AI digest', async () => {
+    await useMailStore.getState().init();
+    useMailStore.setState((s) => ({
+      settings: {
+        ...s.settings,
+        activeAiProviderId: 'minimax',
+        aiProviders: [
+          {
+            id: 'minimax',
+            name: 'MiniMax',
+            baseUrl: 'https://api.minimaxi.com/v1',
+            model: 'MiniMax-M3.1-Flash',
+            proxyUrl: 'direct',
+            apiKeyConfigured: true,
+            apiKeyPreview: 'sk-m••••8888',
+          },
+        ],
+      },
+    }));
+
+    let resolveAi!: () => void;
+    const digestSpy = vi.spyOn(mailApi, 'aiDigestMessages').mockImplementation(async (input) => {
+      if (!input.useAi) {
+        return {
+          rangeLabel: '今日收件箱',
+          totalCount: 5,
+          unreadCount: 1,
+          senderCount: 3,
+          generatedAt: 1700000000,
+          usedAi: false,
+          providerName: null,
+          model: null,
+          overview: '今日共 5 封邮件。',
+          actionItems: [],
+          categories: [],
+          reclassifiedCount: 0,
+          aiError: null,
+        };
+      }
+      await new Promise<void>((resolve) => {
+        resolveAi = resolve;
+      });
+      return {
+        rangeLabel: '今日收件箱',
+        totalCount: 5,
+        unreadCount: 1,
+        senderCount: 3,
+        generatedAt: 1700000001,
+        usedAi: true,
+        providerName: 'MiniMax',
+        model: 'MiniMax-M3.1-Flash',
+        overview: 'AI 已提炼出 1 条安全提醒。',
+        actionItems: [],
+        categories: [],
+        reclassifiedCount: 0,
+        aiError: null,
+      };
+    });
+
+    try {
+      render(
+        <AiDigestModal
+          open
+          onClose={() => {}}
+          onOpenMessage={() => {}}
+          onOpenAiSettings={() => {}}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('今日共 5 封邮件。')).toBeInTheDocument();
+      });
+      expect(screen.queryByTestId('ai-digest-loading-overlay')).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'AI 生成摘要' }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('ai-digest-loading-overlay')).toBeInTheDocument();
+      });
+      expect(screen.getByText('正在生成 AI 邮件摘要...')).toBeInTheDocument();
+      expect(screen.getByText(/MiniMax \(MiniMax-M3\.1-Flash\)/)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '近 7 天' })).toBeDisabled();
+
+      resolveAi();
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('ai-digest-loading-overlay')).not.toBeInTheDocument();
+        expect(screen.getByText('AI 已提炼出 1 条安全提醒。')).toBeInTheDocument();
+      });
+      expect(screen.getByRole('button', { name: '近 7 天' })).toBeEnabled();
+    } finally {
+      digestSpy.mockRestore();
+    }
+  });
+
+  it('supports one-click AI translation with overlay, bilingual toggle, cache, and unconfigured guide', async () => {
+    await useMailStore.getState().init();
+    const msg = {
+      id: 'msg-en-1',
+      accountId: 'acc-g1',
+      folderRole: 'inbox' as const,
+      uid: 1001,
+      messageId: '<en@racknerd.test>',
+      threadId: null,
+      category: 'updates' as const,
+      senderName: 'RackNerd',
+      senderEmail: 'noreply@racknerd.com',
+      recipients: [{ name: 'Me', email: 'me@example.com' }],
+      subject: 'Reset your RackNerd VPS password',
+      snippet: 'We received a request to reset your password',
+      receivedAt: 1700000000,
+      isUnread: false,
+      isFlagged: false,
+      hasAttachments: false,
+      bodyText: 'Hello,\n\nWe received a request to reset your password.\nhttps://ctrl.racknerd.com/reset',
+      bodyHtml: '',
+      attachments: [],
+    };
+
+    // 1. Unconfigured AI provider guides user to settings
+    const onOpenAiSettings = vi.fn();
+    useMailStore.setState((s) => ({
+      selectedMessageDetail: msg,
+      settings: { ...s.settings, activeAiProviderId: null, aiProviders: [] },
+    }));
+    const { unmount } = render(<MessageReaderPane onOpenAiSettings={onOpenAiSettings} />);
+    fireEvent.click(screen.getByRole('button', { name: '一键翻译' }));
+    expect(screen.getByText(/尚未配置 AI 厂商 API Key/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '前往配置 AI 模型' }));
+    expect(onOpenAiSettings).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // 2. Configured AI provider translates with overlay, switches modes, and hits cache
+    useMailStore.setState((s) => ({
+      selectedMessageDetail: msg,
+      settings: {
+        ...s.settings,
+        activeAiProviderId: 'minimax',
+        aiProviders: [
+          {
+            id: 'minimax',
+            name: 'MiniMax',
+            baseUrl: 'https://api.minimaxi.com/v1',
+            model: 'MiniMax-M3.1-Flash',
+            proxyUrl: 'direct',
+            apiKeyConfigured: true,
+            apiKeyPreview: 'sk-m••••8888',
+          },
+        ],
+      },
+    }));
+
+    let resolveTranslate!: () => void;
+    const translateSpy = vi.spyOn(mailApi, 'aiTranslateMessage').mockImplementation(async (input) => {
+      await new Promise<void>((resolve) => {
+        resolveTranslate = resolve;
+      });
+      return {
+        messageId: input.messageId,
+        targetLang: input.targetLang,
+        translatedSubject: '重置您的 RackNerd VPS 密码',
+        translatedBody: '您好，\n\n我们收到了重置密码的请求。\nhttps://ctrl.racknerd.com/reset',
+        providerName: 'MiniMax',
+        model: 'MiniMax-M3.1-Flash',
+      };
+    });
+
+    try {
+      render(<MessageReaderPane onOpenAiSettings={onOpenAiSettings} />);
+      fireEvent.click(screen.getByRole('button', { name: '一键翻译' }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('reader-translate-overlay')).toBeInTheDocument();
+      });
+      expect(screen.getByText('正在翻译邮件...')).toBeInTheDocument();
+
+      resolveTranslate();
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('reader-translate-overlay')).not.toBeInTheDocument();
+        expect(screen.getByText('重置您的 RackNerd VPS 密码')).toBeInTheDocument();
+      });
+      expect(screen.getByText('我们收到了重置密码的请求。')).toBeInTheDocument();
+      expect(translateSpy).toHaveBeenCalledTimes(1);
+
+      // Bilingual view shows both translated body and original iframe
+      fireEvent.click(screen.getByRole('button', { name: '双语对照' }));
+      expect(screen.getByText('我们收到了重置密码的请求。')).toBeInTheDocument();
+      expect(screen.getByTitle('mail-body-msg-en-1')).toBeInTheDocument();
+
+      // Switch to original and back via top button -> hits memory cache (still 1 API call)
+      fireEvent.click(screen.getAllByRole('button', { name: '查看原文' })[0]);
+      expect(screen.queryByText('重置您的 RackNerd VPS 密码')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '一键翻译' }));
+      expect(screen.getByText('重置您的 RackNerd VPS 密码')).toBeInTheDocument();
+      expect(translateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      translateSpy.mockRestore();
     }
   });
 });

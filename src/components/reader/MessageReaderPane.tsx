@@ -1,29 +1,74 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   Download,
   Eye,
   Flag,
   Forward,
   KeyRound,
+  Languages,
+  Loader2,
   Lock,
   Mail,
   MailOpen,
   Paperclip,
   Plus,
+  RefreshCw,
   Reply,
   ReplyAll,
   ShieldCheck,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { mailApi } from '../../services/mailApi';
 import { useMailStore } from '../../stores/useMailStore';
+import type { AiTranslateResult, AiTranslateTargetLang } from '../../types/mail';
+import { openExternalUrl } from '../../utils/accountDiagnostics';
 import { prepareMailHtmlForIframe } from '../../utils/sanitizeMailHtml';
 
 interface MessageReaderPaneProps {
   onOpenAddAccount?: () => void;
   onEnableDemo?: () => void;
+  onOpenAiSettings?: () => void;
+}
+
+const TARGET_LANG_OPTIONS: { id: AiTranslateTargetLang; label: string }[] = [
+  { id: 'zh-CN', label: '简体中文' },
+  { id: 'en', label: 'English' },
+  { id: 'ja', label: '日本語' },
+  { id: 'ko', label: '한국어' },
+];
+
+function inferDefaultTargetLang(subject: string, bodyText: string): AiTranslateTargetLang {
+  const sample = `${subject} ${bodyText.slice(0, 600)}`;
+  const cjkMatches = sample.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+  const nonSpaceLen = sample.replace(/\s+/g, '').length;
+  if (nonSpaceLen > 0 && cjkMatches / nonSpaceLen > 0.25) {
+    return 'en';
+  }
+  return 'zh-CN';
+}
+
+function renderTranslatedLineWithLinks(line: string, lineIdx: number) {
+  const urlRe = /(https?:\/\/[^\s)>"'<>]+)/g;
+  const parts = line.split(urlRe);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//.test(part)) {
+      return (
+        <button
+          key={`${lineIdx}-${idx}`}
+          type="button"
+          onClick={() => void openExternalUrl(part)}
+          className="text-[#007aff] dark:text-sky-400 hover:underline break-all text-left inline cursor-pointer"
+        >
+          {part}
+        </button>
+      );
+    }
+    return <span key={`${lineIdx}-${idx}`}>{part}</span>;
+  });
 }
 
 function formatBytes(bytes: number): string {
@@ -41,6 +86,7 @@ function getInitials(name: string | null, email: string): string {
 export function MessageReaderPane({
   onOpenAddAccount,
   onEnableDemo,
+  onOpenAiSettings,
 }: MessageReaderPaneProps = {}) {
   const {
     accounts,
@@ -58,6 +104,111 @@ export function MessageReaderPane({
   } = useMailStore();
 
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
+  const translationCacheRef = useRef<Map<string, AiTranslateResult>>(new Map());
+  const [translateTargetLang, setTranslateTargetLang] = useState<AiTranslateTargetLang>('zh-CN');
+  const [translationViewMode, setTranslationViewMode] = useState<'original' | 'translated' | 'bilingual'>('original');
+  const [translation, setTranslation] = useState<AiTranslateResult | null>(null);
+  const [translating, setTranslating] = useState(false);
+  const [translateElapsedSec, setTranslateElapsedSec] = useState(0);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const [needAiSetup, setNeedAiSetup] = useState(false);
+
+  const activeAiProvider = useMemo(
+    () =>
+      settings.aiProviders.find(
+        (p) => p.id === settings.activeAiProviderId && p.apiKeyConfigured,
+      ) ??
+      settings.aiProviders.find((p) => p.apiKeyConfigured) ??
+      null,
+    [settings.aiProviders, settings.activeAiProviderId],
+  );
+
+  useEffect(() => {
+    if (!selectedMessageDetail) {
+      setTranslation(null);
+      setTranslationViewMode('original');
+      setTranslateError(null);
+      setNeedAiSetup(false);
+      return;
+    }
+    const defaultLang = inferDefaultTargetLang(
+      selectedMessageDetail.subject,
+      selectedMessageDetail.bodyText || '',
+    );
+    setTranslateTargetLang(defaultLang);
+    setTranslation(
+      translationCacheRef.current.get(`${selectedMessageDetail.id}:${defaultLang}`) ?? null,
+    );
+    setTranslationViewMode('original');
+    setTranslateError(null);
+    setNeedAiSetup(false);
+  }, [selectedMessageDetail?.id]);
+
+  useEffect(() => {
+    if (!translating) {
+      setTranslateElapsedSec(0);
+      return;
+    }
+    setTranslateElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setTranslateElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [translating]);
+
+  const runTranslate = async (lang: AiTranslateTargetLang, force = false) => {
+    if (!selectedMessageDetail) return;
+    if (!activeAiProvider) {
+      setNeedAiSetup(true);
+      setTranslateError(null);
+      return;
+    }
+    const cacheKey = `${selectedMessageDetail.id}:${lang}`;
+    if (!force) {
+      const cached = translationCacheRef.current.get(cacheKey);
+      if (cached) {
+        setTranslation(cached);
+        setTranslateTargetLang(lang);
+        setTranslationViewMode('translated');
+        setTranslateError(null);
+        setNeedAiSetup(false);
+        return;
+      }
+    }
+
+    setTranslating(true);
+    setTranslateError(null);
+    setNeedAiSetup(false);
+    setTranslateTargetLang(lang);
+    try {
+      const res = await mailApi.aiTranslateMessage({
+        messageId: selectedMessageDetail.id,
+        targetLang: lang,
+        providerId: activeAiProvider.id,
+      });
+      translationCacheRef.current.set(cacheKey, res);
+      setTranslation(res);
+      setTranslationViewMode('translated');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setTranslateError(msg);
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const handleOneClickTranslate = () => {
+    if (!selectedMessageDetail || translating) return;
+    if (translation && translationViewMode !== 'original') {
+      setTranslationViewMode('original');
+      return;
+    }
+    if (translation) {
+      setTranslationViewMode('translated');
+      return;
+    }
+    void runTranslate(translateTargetLang, false);
+  };
 
   const account = accounts.find((a) => a.id === selectedMessageDetail?.accountId);
 
@@ -226,10 +377,47 @@ export function MessageReaderPane({
                 <Lock className="w-3 h-3" />
                 沙箱阅读
               </span>
+              <button
+                type="button"
+                disabled={translating}
+                onClick={handleOneClickTranslate}
+                title={
+                  translation && translationViewMode !== 'original'
+                    ? '切回原文'
+                    : `一键翻译为${TARGET_LANG_OPTIONS.find((l) => l.id === translateTargetLang)?.label ?? '简体中文'}`
+                }
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium border transition cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
+                  translation && translationViewMode !== 'original'
+                    ? 'bg-[#007aff] text-white border-transparent shadow-2xs'
+                    : 'bg-[#007aff]/10 hover:bg-[#007aff]/18 border-[#007aff]/25 text-[#007aff] dark:text-sky-300'
+                }`}
+              >
+                {translating ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Languages className="w-3 h-3" />
+                )}
+                <span>
+                  {translating
+                    ? '翻译中...'
+                    : translation && translationViewMode !== 'original'
+                      ? '查看原文'
+                      : '一键翻译'}
+                </span>
+              </button>
             </div>
             <h1 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100 leading-snug select-text">
-              {selectedMessageDetail.subject}
+              {translation && translationViewMode !== 'original'
+                ? translation.translatedSubject
+                : selectedMessageDetail.subject}
             </h1>
+            {translation &&
+              translationViewMode !== 'original' &&
+              translation.translatedSubject !== selectedMessageDetail.subject && (
+                <p className="text-xs text-zinc-400 dark:text-zinc-500 mt-0.5 select-text">
+                  原文：{selectedMessageDetail.subject}
+                </p>
+              )}
           </div>
 
           {/* Inline quick actions */}
@@ -413,6 +601,125 @@ export function MessageReaderPane({
           </div>
         )}
 
+        {/* AI Translation Controls / Setup Hint / Error Banner */}
+        {needAiSetup && (
+          <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl text-xs bg-amber-500/10 border border-amber-500/25 text-amber-900 dark:text-amber-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                尚未配置 AI 厂商 API Key（支持 DeepSeek、Kimi、智谱 GLM、MiniMax 等），配置后即可一键翻译邮件。
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {onOpenAiSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenAiSettings}
+                  className="px-2.5 py-1 rounded-lg bg-[#007aff] hover:bg-[#0066d6] text-white font-medium cursor-pointer"
+                >
+                  前往配置 AI 模型
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="关闭翻译提示"
+                onClick={() => setNeedAiSetup(false)}
+                className="p-0.5 rounded hover:bg-black/8 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {translateError && (
+          <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl text-xs bg-rose-500/10 border border-rose-500/25 text-rose-700 dark:text-rose-300">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="break-all">{translateError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void runTranslate(translateTargetLang, true)}
+              className="shrink-0 font-medium underline cursor-pointer"
+            >
+              重试
+            </button>
+          </div>
+        )}
+
+        {translation && (
+          <div className="flex items-center justify-between gap-2 flex-wrap px-3 py-1.5 rounded-xl text-xs bg-[#007aff]/[0.06] dark:bg-sky-400/10 border border-[#007aff]/20 text-zinc-800 dark:text-zinc-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <Languages className="w-3.5 h-3.5 text-[#007aff] shrink-0" />
+              <span className="text-[11px] font-medium truncate">
+                AI 翻译 · {translation.providerName}
+                {translation.model ? ` (${translation.model})` : ''}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="inline-flex items-center rounded-lg bg-black/5 dark:bg-white/8 p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: 'translated', label: '仅译文' },
+                    { id: 'bilingual', label: '双语对照' },
+                    { id: 'original', label: '查看原文' },
+                  ] as const
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => setTranslationViewMode(mode.id)}
+                    className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                      translationViewMode === mode.id
+                        ? 'bg-white dark:bg-zinc-800 text-zinc-950 dark:text-white shadow-2xs'
+                        : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
+              <select
+                aria-label="翻译目标语言"
+                value={translateTargetLang}
+                disabled={translating}
+                onChange={(e) =>
+                  void runTranslate(e.target.value as AiTranslateTargetLang, false)
+                }
+                className="h-6 px-1.5 rounded-md border border-black/12 dark:border-white/15 bg-white dark:bg-zinc-900 text-[11px] cursor-pointer"
+              >
+                {TARGET_LANG_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={translating}
+                onClick={() => void runTranslate(translateTargetLang, true)}
+                title="重新调用 AI 翻译"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-black/10 dark:border-white/12 bg-white/80 dark:bg-zinc-900/80 hover:bg-white dark:hover:bg-zinc-900 text-[11px] cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${translating ? 'animate-spin' : ''}`} />
+                <span>重新翻译</span>
+              </button>
+              <button
+                type="button"
+                aria-label="关闭译文视图"
+                onClick={() => {
+                  setTranslationViewMode('original');
+                  setTranslateError(null);
+                }}
+                className="p-0.5 rounded hover:bg-black/8 dark:hover:bg-white/10 text-zinc-500 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Attachments */}
         {selectedMessageDetail.attachments.length > 0 && (
           <div className="flex flex-wrap gap-2 pt-1">
@@ -434,14 +741,83 @@ export function MessageReaderPane({
         )}
       </div>
 
-      {/* Sandboxed Email HTML Frame */}
-      <div className="flex-1 min-h-0 px-6 py-4 overflow-hidden">
-        <iframe
-          title={`mail-body-${selectedMessageDetail.id}`}
-          sandbox="allow-same-origin allow-popups"
-          srcDoc={sanitized.srcDoc}
-          className="w-full h-full border-0 bg-transparent"
-        />
+      {/* Sandboxed Email HTML Frame + Optional AI Translation View & Loading Overlay */}
+      <div className="flex-1 min-h-0 relative flex flex-col overflow-hidden">
+        {translating && (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-label="正在翻译邮件"
+            data-testid="reader-translate-overlay"
+            className="absolute inset-0 z-20 flex items-center justify-center bg-white/70 dark:bg-zinc-950/70 backdrop-blur-[2px] animate-[openmail-fade-in_150ms_ease-out]"
+          >
+            <div className="mx-6 px-5 py-4 rounded-2xl bg-white/95 dark:bg-zinc-900/95 border border-black/10 dark:border-white/12 shadow-xl flex flex-col items-center gap-2.5 max-w-xs text-center">
+              <div className="w-9 h-9 rounded-2xl bg-[#007aff]/12 dark:bg-sky-400/15 flex items-center justify-center">
+                <Loader2 className="w-5 h-5 animate-spin text-[#007aff] dark:text-sky-400" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-xs font-semibold text-zinc-950 dark:text-white">
+                  正在翻译邮件...
+                </div>
+                <div className="text-[11px] text-zinc-600 dark:text-zinc-300">
+                  {activeAiProvider?.name ?? 'AI 模型'}
+                  {activeAiProvider?.model ? ` (${activeAiProvider.model})` : ''} · 目标：
+                  {TARGET_LANG_OPTIONS.find((l) => l.id === translateTargetLang)?.label ?? '简体中文'}
+                </div>
+                <div className="text-[10.5px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+                  已等待 {translateElapsedSec}s
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {translation && translationViewMode === 'translated' ? (
+          <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar px-6 py-5">
+            <div className="max-w-3xl rounded-2xl border border-black/8 dark:border-white/10 bg-zinc-50/60 dark:bg-zinc-900/60 p-5 text-[14px] leading-relaxed text-zinc-800 dark:text-zinc-100 select-text whitespace-pre-wrap break-words space-y-2">
+              {translation.translatedBody.split('\n').map((line, i) => (
+                <p key={i} className={line.trim() === '' ? 'h-2' : undefined}>
+                  {line.trim() === '' ? null : renderTranslatedLineWithLinks(line, i)}
+                </p>
+              ))}
+            </div>
+          </div>
+        ) : translation && translationViewMode === 'bilingual' ? (
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row divide-y lg:divide-y-0 lg:divide-x divide-black/8 dark:divide-white/10 overflow-hidden">
+            <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar px-5 py-4 space-y-2">
+              <div className="text-[11px] font-semibold text-[#007aff] dark:text-sky-400 uppercase tracking-wide">
+                译文 ({TARGET_LANG_OPTIONS.find((l) => l.id === translateTargetLang)?.label ?? translateTargetLang})
+              </div>
+              <div className="text-[13.5px] leading-relaxed text-zinc-800 dark:text-zinc-100 select-text whitespace-pre-wrap break-words space-y-2">
+                {translation.translatedBody.split('\n').map((line, i) => (
+                  <p key={i} className={line.trim() === '' ? 'h-2' : undefined}>
+                    {line.trim() === '' ? null : renderTranslatedLineWithLinks(line, i)}
+                  </p>
+                ))}
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 flex flex-col px-5 py-4 overflow-hidden">
+              <div className="text-[11px] font-semibold text-zinc-400 dark:text-zinc-500 uppercase tracking-wide mb-2 shrink-0">
+                原文
+              </div>
+              <iframe
+                title={`mail-body-${selectedMessageDetail.id}`}
+                sandbox="allow-same-origin allow-popups"
+                srcDoc={sanitized.srcDoc}
+                className="flex-1 w-full min-h-0 border-0 bg-transparent"
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1 min-h-0 px-6 py-4 overflow-hidden">
+            <iframe
+              title={`mail-body-${selectedMessageDetail.id}`}
+              sandbox="allow-same-origin allow-popups"
+              srcDoc={sanitized.srcDoc}
+              className="w-full h-full border-0 bg-transparent"
+            />
+          </div>
+        )}
       </div>
     </main>
   );

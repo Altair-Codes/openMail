@@ -74,8 +74,12 @@ export function AiDigestModal({
 
   const [range, setRange] = useState<AiDigestRange>('today');
   const [report, setReport] = useState<AiDigestReport | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loadingMode, setLoadingMode] = useState<'idle' | 'local' | 'ai_digest' | 'ai_reclassify'>('idle');
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loading = loadingMode !== 'idle';
+  const isAiBusy = loadingMode === 'ai_digest' || loadingMode === 'ai_reclassify';
 
   const activeProvider =
     settings.aiProviders.find(
@@ -90,7 +94,9 @@ export function AiDigestModal({
 
   const fetchDigest = useCallback(
     async (opts: { range: AiDigestRange; useAi: boolean; applyReclassify: boolean }) => {
-      setLoading(true);
+      setLoadingMode(
+        !opts.useAi ? 'local' : opts.applyReclassify ? 'ai_reclassify' : 'ai_digest',
+      );
       setErrorMsg(null);
       try {
         const res = await mailApi.aiDigestMessages({
@@ -111,11 +117,23 @@ export function AiDigestModal({
         const msg = err instanceof Error ? err.message : String(err);
         setErrorMsg(msg);
       } finally {
-        setLoading(false);
+        setLoadingMode('idle');
       }
     },
     [activeProvider?.id, refreshData, selectedAccountId, showToast],
   );
+
+  useEffect(() => {
+    if (!isAiBusy) {
+      setElapsedSec(0);
+      return;
+    }
+    setElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isAiBusy]);
 
   useEffect(() => {
     if (!open) return;
@@ -179,8 +197,9 @@ export function AiDigestModal({
               <button
                 key={opt.id}
                 type="button"
+                disabled={isAiBusy}
                 onClick={() => setRange(opt.id)}
-                className={`px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
+                className={`px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                   range === opt.id
                     ? 'bg-white dark:bg-zinc-800 text-zinc-950 dark:text-white shadow-xs'
                     : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
@@ -235,7 +254,38 @@ export function AiDigestModal({
         </div>
 
         {/* Scrollable Cards */}
-        <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar px-6 pb-6 space-y-3">
+        <div className="flex-1 min-h-0 relative flex flex-col">
+          {isAiBusy && (
+            <div
+              role="status"
+              aria-live="polite"
+              aria-label={loadingMode === 'ai_reclassify' ? '正在整理并重分类邮件' : '正在生成 AI 邮件摘要'}
+              data-testid="ai-digest-loading-overlay"
+              className="absolute inset-0 z-20 flex items-center justify-center bg-[#f4f4f6]/72 dark:bg-zinc-950/72 backdrop-blur-[2px] animate-[openmail-fade-in_150ms_ease-out]"
+            >
+              <div className="mx-6 px-6 py-5 rounded-2xl bg-white/95 dark:bg-zinc-900/95 border border-black/10 dark:border-white/12 shadow-xl flex flex-col items-center gap-3 max-w-sm text-center">
+                <div className="w-10 h-10 rounded-2xl bg-[#007aff]/12 dark:bg-sky-400/15 flex items-center justify-center">
+                  <Loader2 className="w-5 h-5 animate-spin text-[#007aff] dark:text-sky-400" />
+                </div>
+                <div className="space-y-1">
+                  <div className="text-sm font-semibold text-zinc-950 dark:text-white">
+                    {loadingMode === 'ai_reclassify'
+                      ? '正在整理并重分类邮件...'
+                      : '正在生成 AI 邮件摘要...'}
+                  </div>
+                  <div className="text-xs text-zinc-600 dark:text-zinc-300">
+                    {activeProvider?.name ?? 'AI 模型'}
+                    {activeProvider?.model ? ` (${activeProvider.model})` : ''} 正在分析{' '}
+                    {report?.totalCount ?? 0} 封邮件
+                  </div>
+                  <div className="text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+                    已等待 {elapsedSec}s · 思考型模型可能需要 10–30 秒
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+          <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar px-6 pb-6 space-y-3">
           {!activeProvider && (
             <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
               <span>
@@ -396,6 +446,7 @@ export function AiDigestModal({
               </div>
             </>
           )}
+          </div>
         </div>
       </div>
     </div>

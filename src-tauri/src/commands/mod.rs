@@ -6,8 +6,8 @@ use tauri_plugin_opener::OpenerExt;
 use tracing::warn;
 
 use crate::ai::{
-    generate_ai_compose, generate_mail_digest, mask_api_key, normalize_chat_completions_url,
-    test_ai_provider,
+    generate_ai_compose, generate_ai_translation, generate_mail_digest, mask_api_key,
+    normalize_chat_completions_url, test_ai_provider,
 };
 use crate::auth::oauth_gmail::run_gmail_loopback_pkce;
 use crate::db::repo::NewAccountRecord;
@@ -22,9 +22,10 @@ use crate::mail::proxy_dial::{
 use crate::mail::smtp_router::OutboxRouter;
 use crate::models::{
     AccountSummary, AiComposeDraft, AiComposeInput, AiDigestInput, AiDigestReport,
-    AiProviderConfig, AiTestResult, AppPasswordAccountInput, AppSettings, BulkDeleteMessagesInput,
-    FolderSummary, HealthReport, MarkAllReadInput, MessageDetail, MessageListQuery, MessageSummary,
-    OutboxItem, PagedMessages, SaveAiProviderInput, SendEmailInput, UpdateAccountInput,
+    AiProviderConfig, AiTestResult, AiTranslateInput, AiTranslateResult, AppPasswordAccountInput,
+    AppSettings, BulkDeleteMessagesInput, FolderSummary, HealthReport, MarkAllReadInput,
+    MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages,
+    SaveAiProviderInput, SendEmailInput, UpdateAccountInput,
 };
 use crate::platform::window::open_compose_window;
 use crate::security::file_crypto::FileCrypto;
@@ -456,7 +457,10 @@ pub async fn account_sync_now(
     state: State<'_, AppState>,
     account_id: Option<String>,
 ) -> AppResult<()> {
-    state.sync_manager.trigger_sync_now(account_id.as_deref());
+    state
+        .sync_manager
+        .trigger_sync_now_and_wait(account_id.as_deref(), std::time::Duration::from_secs(12))
+        .await;
     Ok(())
 }
 
@@ -847,7 +851,13 @@ pub async fn ai_digest_messages(
         .provider_id
         .as_deref()
         .or(settings.active_ai_provider_id.as_deref());
-    let provider_opt = target_id.and_then(|id| settings.ai_providers.iter().find(|p| p.id == id));
+    let mut provider_opt = target_id.and_then(|id| settings.ai_providers.iter().find(|p| p.id == id));
+    if provider_opt.is_none() {
+        provider_opt = settings
+            .ai_providers
+            .iter()
+            .find(|p| state.vault.load_ai_api_key(&p.id).ok().flatten().is_some());
+    }
 
     generate_mail_digest(&state.db, state.vault.as_ref(), &payload, provider_opt).await
 }
@@ -886,4 +896,49 @@ pub async fn ai_compose_draft(
     };
 
     generate_ai_compose(provider, api_key.as_str(), &payload, reply_context.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn ai_translate_message(
+    state: State<'_, AppState>,
+    payload: AiTranslateInput,
+) -> AppResult<AiTranslateResult> {
+    let settings = state.db.load_app_settings()?;
+    let target_id = payload
+        .provider_id
+        .as_deref()
+        .or(settings.active_ai_provider_id.as_deref());
+    let provider = target_id
+        .and_then(|id| settings.ai_providers.iter().find(|p| p.id == id))
+        .or_else(|| {
+            settings
+                .ai_providers
+                .iter()
+                .find(|p| state.vault.load_ai_api_key(&p.id).ok().flatten().is_some())
+        })
+        .ok_or_else(|| {
+            AppError::InvalidInput("请先在「设置 → AI 助手」配置并启用一个 AI 厂商".to_string())
+        })?;
+
+    let api_key = state
+        .vault
+        .load_ai_api_key(&provider.id)?
+        .ok_or_else(|| {
+            AppError::InvalidInput(format!("厂商「{}」尚未存入 API Key", provider.name))
+        })?;
+
+    let detail = state
+        .db
+        .get_message_detail(&payload.message_id, Some(&state.file_crypto))?;
+
+    generate_ai_translation(
+        provider,
+        api_key.as_str(),
+        &detail.id,
+        &detail.subject,
+        &detail.body_text,
+        &detail.body_html,
+        &payload.target_lang,
+    )
+    .await
 }

@@ -115,6 +115,8 @@ export function MessageListPane({
     searchKeyword,
     selectedMessageId,
     loadingList,
+    syncing,
+    syncingAccountId,
     markingAllRead,
     deletingMessages,
     hasMore,
@@ -182,6 +184,11 @@ export function MessageListPane({
   });
 
   const currentAccount = selectedAccountId ? accountMap.get(selectedAccountId) : null;
+  const syncingScopeText = syncingAccountId
+    ? (accountMap.get(syncingAccountId)?.email ?? '当前账号')
+    : accounts.length > 0
+      ? `全部 ${accounts.length} 个账号`
+      : '正在同步收件箱';
   const headerTitle =
     searchResults !== null
       ? `搜索 “${searchKeyword}”`
@@ -626,10 +633,11 @@ export function MessageListPane({
                 )}
                 <button
                   type="button"
+                  disabled={syncing}
                   onClick={() => void syncNow(currentAccount.id)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/80 dark:bg-zinc-900/70 border border-black/10 dark:border-white/12 hover:bg-white dark:hover:bg-zinc-900 font-medium cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/80 dark:bg-zinc-900/70 border border-black/10 dark:border-white/12 hover:bg-white dark:hover:bg-zinc-900 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-wait"
                 >
-                  <RefreshCw className="w-3 h-3" />
+                  <RefreshCw className={`w-3 h-3 ${syncing ? 'animate-spin text-[#007aff]' : ''}`} />
                   <span>立即重试</span>
                 </button>
               </div>
@@ -638,11 +646,35 @@ export function MessageListPane({
         })()}
 
       {/* Virtualized Message List */}
-      <div
-        ref={parentRef}
-        onScroll={handleScroll}
-        className="flex-1 overflow-y-auto mac-scrollbar relative"
-      >
+      <div className="flex-1 min-h-0 relative flex flex-col">
+        {syncing && (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-label="正在刷新邮件"
+            data-testid="message-list-sync-overlay"
+            className="absolute inset-0 z-20 flex items-center justify-center bg-white/60 dark:bg-zinc-950/60 backdrop-blur-[2px] animate-[openmail-fade-in_150ms_ease-out]"
+          >
+            <div className="mx-4 px-4 py-3 rounded-2xl bg-white/95 dark:bg-zinc-900/95 border border-black/10 dark:border-white/12 shadow-lg flex flex-col items-center gap-2 max-w-[240px]">
+              <div className="w-8 h-8 rounded-full bg-[#007aff]/10 dark:bg-sky-400/15 flex items-center justify-center">
+                <RefreshCw className="w-4 h-4 animate-spin text-[#007aff] dark:text-sky-400" />
+              </div>
+              <div className="text-center space-y-0.5 min-w-0 max-w-full">
+                <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  正在刷新邮件...
+                </div>
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate max-w-[200px]">
+                  {syncingScopeText}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+        <div
+          ref={parentRef}
+          onScroll={handleScroll}
+          className="flex-1 overflow-y-auto mac-scrollbar relative"
+        >
         {displayMessages.length === 0 && !loadingList ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 text-zinc-400 dark:text-zinc-500">
             <p className="text-sm font-medium">当前视图暂无邮件</p>
@@ -798,6 +830,7 @@ export function MessageListPane({
             })}
           </div>
         )}
+        </div>
       </div>
     </section>
   );

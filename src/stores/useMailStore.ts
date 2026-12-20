@@ -57,6 +57,7 @@ interface MailState {
   detailLoading: boolean;
   loadingList: boolean;
   syncing: boolean;
+  syncingAccountId: string | null;
   markingAllRead: boolean;
   deletingMessages: boolean;
   allowRemoteImagesByMsgId: Record<string, boolean>;
@@ -108,6 +109,8 @@ export const applyThemeClass = applyThemeDom;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingUpdateRef: PendingAppUpdate | null = null;
 let startupUpdateCheckScheduled = false;
+let manualSyncAddedCount = 0;
+const MIN_SYNC_VISUAL_MS = 550;
 const UPDATE_PROXY_STORAGE_KEY = 'openmail.updateProxy.v1';
 
 function loadStoredUpdateProxy(): string {
@@ -167,6 +170,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   detailLoading: false,
   loadingList: false,
   syncing: false,
+  syncingAccountId: null,
   markingAllRead: false,
   deletingMessages: false,
   allowRemoteImagesByMsgId: {},
@@ -212,7 +216,10 @@ export const useMailStore = create<MailState>((set, get) => ({
     }
 
     await mailApi.subscribeEvents({
-      onNewMessages: () => {
+      onNewMessages: (payload) => {
+        if (get().syncing) {
+          manualSyncAddedCount += payload.addedCount;
+        }
         void get().refreshData();
       },
       onAuthStatus: (payload) => {
@@ -641,16 +648,30 @@ export const useMailStore = create<MailState>((set, get) => ({
   },
 
   syncNow: async (accountId = null) => {
+    if (get().syncing) return;
     const { settings } = get();
-    set({ syncing: true });
+    const startedAt = Date.now();
+    manualSyncAddedCount = 0;
+    set({ syncing: true, syncingAccountId: accountId ?? null });
     try {
       await mailApi.accountSyncNow(accountId ?? null, settings.demoMode);
+      const isTestEnv = (import.meta as { env?: { MODE?: string } }).env?.MODE === 'test';
+      if (!isTestEnv) {
+        const remaining = MIN_SYNC_VISUAL_MS - (Date.now() - startedAt);
+        if (remaining > 0) {
+          await new Promise((resolve) => setTimeout(resolve, remaining));
+        }
+      }
       await get().refreshData();
-      get().showToast('同步完成');
+      get().showToast(
+        manualSyncAddedCount > 0
+          ? `同步完成 · 收到 ${manualSyncAddedCount} 封新邮件`
+          : '同步完成 · 已是最新',
+      );
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err));
     } finally {
-      set({ syncing: false });
+      set({ syncing: false, syncingAccountId: null });
     }
   },
 

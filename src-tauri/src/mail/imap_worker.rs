@@ -1,5 +1,5 @@
 use async_imap::extensions::idle::IdleResponse;
-use futures::TryStreamExt;
+use futures::{future::join_all, TryStreamExt};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -45,7 +45,14 @@ impl BgJoinHandle {
 struct WorkerHandle {
     cancel_tx: watch::Sender<bool>,
     sync_now_tx: watch::Sender<u64>,
+    sync_done_rx: watch::Receiver<u64>,
     join: BgJoinHandle,
+}
+
+fn mark_sync_done_gen(handled_gen: u64, sync_done_tx: &watch::Sender<u64>) {
+    if *sync_done_tx.borrow() < handled_gen {
+        let _ = sync_done_tx.send(handled_gen);
+    }
 }
 
 #[derive(Clone)]
@@ -119,11 +126,13 @@ impl SyncManager {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (sync_now_tx, sync_now_rx) = watch::channel(0u64);
+        let (sync_done_tx, sync_done_rx) = watch::channel(0u64);
         let ctx = self.clone();
         let account_id = account.id.clone();
 
         let fut = async move {
-            ctx.run_account_loop(account_id, cancel_rx, sync_now_rx).await;
+            ctx.run_account_loop(account_id, cancel_rx, sync_now_rx, sync_done_tx)
+                .await;
         };
         let join = if tokio::runtime::Handle::try_current().is_ok() {
             BgJoinHandle::Tokio(tokio::spawn(fut))
@@ -137,6 +146,7 @@ impl SyncManager {
                 WorkerHandle {
                     cancel_tx,
                     sync_now_tx,
+                    sync_done_rx,
                     join,
                 },
             );
@@ -161,6 +171,41 @@ impl SyncManager {
                 }
             }
         }
+    }
+
+    pub async fn trigger_sync_now_and_wait(&self, account_id: Option<&str>, timeout: Duration) {
+        let waiters: Vec<(u64, watch::Receiver<u64>)> = {
+            let Ok(guard) = self.workers.lock() else {
+                return;
+            };
+            let mut list = Vec::new();
+            for (id, handle) in guard.iter() {
+                if account_id.is_none() || account_id == Some(id.as_str()) {
+                    let next = *handle.sync_now_tx.borrow() + 1;
+                    let _ = handle.sync_now_tx.send(next);
+                    list.push((next, handle.sync_done_rx.clone()));
+                }
+            }
+            list
+        };
+
+        if waiters.is_empty() {
+            return;
+        }
+
+        let futures = waiters.into_iter().map(|(target, mut done_rx)| async move {
+            loop {
+                let current = *done_rx.borrow();
+                if current >= target {
+                    break;
+                }
+                if done_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let _ = tokio::time::timeout(timeout, join_all(futures)).await;
     }
 
     fn emit_status(&self, account_id: &str, status: &str, detail: Option<&str>, last_sync: Option<i64>) {
@@ -200,6 +245,7 @@ impl SyncManager {
         account_id: String,
         mut cancel_rx: watch::Receiver<bool>,
         mut sync_now_rx: watch::Receiver<u64>,
+        sync_done_tx: watch::Sender<u64>,
     ) {
         let mut consecutive_failures: u32 = 0;
         let mut idle_supported = true;
@@ -222,6 +268,7 @@ impl SyncManager {
                     &mut idle_supported,
                     &mut cancel_rx,
                     &mut sync_now_rx,
+                    &sync_done_tx,
                 )
                 .await
             {
@@ -237,6 +284,7 @@ impl SyncManager {
                             consecutive_failures = 0;
                             warn!("Account {} auth error: {}", account.email, detail);
                             self.emit_status(&account_id, "auth_error", Some(&detail), None);
+                            mark_sync_done_gen(*sync_now_rx.borrow(), &sync_done_tx);
 
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_secs(60)) => {}
@@ -250,6 +298,7 @@ impl SyncManager {
                             consecutive_failures = consecutive_failures.saturating_add(1);
                             warn!("Account {} transient sync error: {}", account.email, detail);
                             self.emit_status(&account_id, "reconnecting", Some(&detail), None);
+                            mark_sync_done_gen(*sync_now_rx.borrow(), &sync_done_tx);
 
                             tokio::select! {
                                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -265,12 +314,14 @@ impl SyncManager {
                                 account.email, hb_secs, detail
                             );
                             self.emit_status(&account_id, "offline", Some(&detail), None);
+                            mark_sync_done_gen(*sync_now_rx.borrow(), &sync_done_tx);
 
                             let recovered = self
                                 .wait_for_network_recovery(
                                     &account,
                                     &mut cancel_rx,
                                     &mut sync_now_rx,
+                                    &sync_done_tx,
                                 )
                                 .await;
                             if !recovered {
@@ -296,6 +347,7 @@ impl SyncManager {
         account: &AccountSummary,
         cancel_rx: &mut watch::Receiver<bool>,
         sync_now_rx: &mut watch::Receiver<u64>,
+        sync_done_tx: &watch::Sender<u64>,
     ) -> bool {
         loop {
             tokio::select! {
@@ -312,6 +364,7 @@ impl SyncManager {
                 return false;
             }
 
+            let handled_gen = *sync_now_rx.borrow();
             let latest = match self.db.get_account(&account.id) {
                 Ok(a) => a,
                 Err(_) => return false,
@@ -324,6 +377,7 @@ impl SyncManager {
                 info!("Heartbeat detected network recovery for {}", latest.email);
                 return true;
             }
+            mark_sync_done_gen(handled_gen, sync_done_tx);
         }
     }
 
@@ -367,6 +421,7 @@ impl SyncManager {
         inbox_remote: &str,
         cancel_rx: &mut watch::Receiver<bool>,
         sync_now_rx: &mut watch::Receiver<u64>,
+        sync_done_tx: &watch::Sender<u64>,
     ) -> AppResult<()> {
         let online_detail = if account.proxy_url.is_some() {
             "IMAP 定时轮询已保活 · 独立代理通道"
@@ -392,6 +447,7 @@ impl SyncManager {
                 _ = sync_now_rx.changed() => true,
             };
 
+            let handled_gen = *sync_now_rx.borrow();
             tokio::time::timeout(Duration::from_secs(IDLE_IO_TIMEOUT_SECS), session.noop())
                 .await
                 .map_err(|_| AppError::Network("IMAP NOOP 保活超时，连接已断开".to_string()))?
@@ -405,6 +461,7 @@ impl SyncManager {
 
             let ts = chrono::Utc::now().timestamp();
             self.emit_status(&account.id, "online", Some(online_detail), Some(ts));
+            mark_sync_done_gen(handled_gen, sync_done_tx);
 
             session
                 .select(inbox_remote)
@@ -419,7 +476,9 @@ impl SyncManager {
         idle_supported: &mut bool,
         cancel_rx: &mut watch::Receiver<bool>,
         sync_now_rx: &mut watch::Receiver<u64>,
+        sync_done_tx: &watch::Sender<u64>,
     ) -> AppResult<()> {
+        let initial_gen = *sync_now_rx.borrow();
         let (mut session, _) = open_imap_session(account, &self.vault).await?;
         let folders = discover_and_store_folders(&mut session, &self.db, &account.id).await?;
 
@@ -457,6 +516,7 @@ impl SyncManager {
             (false, false) => "IMAP 定时轮询已保活 · 直连",
         };
         self.emit_status(&account.id, "online", Some(online_detail), Some(now));
+        mark_sync_done_gen(initial_gen, sync_done_tx);
 
         // Enter IDLE or NOOP polling loop on INBOX
         session
@@ -473,6 +533,7 @@ impl SyncManager {
                     &inbox_remote,
                     cancel_rx,
                     sync_now_rx,
+                    sync_done_tx,
                 )
                 .await;
         }
@@ -532,11 +593,13 @@ impl SyncManager {
 
             match idle_outcome {
                 IdleResponse::NewData(_) | IdleResponse::ManualInterrupt => {
+                    let handled_gen = *sync_now_rx.borrow();
                     self.emit_status(&account.id, "syncing", Some("正在拉取新邮件..."), None);
                     self.sync_folders_pass(&mut session, account, &folders, "incremental sync")
                         .await?;
                     let ts = chrono::Utc::now().timestamp();
                     self.emit_status(&account.id, "online", Some("IMAP IDLE 已保活"), Some(ts));
+                    mark_sync_done_gen(handled_gen, sync_done_tx);
                     session
                         .select(&inbox_remote)
                         .await

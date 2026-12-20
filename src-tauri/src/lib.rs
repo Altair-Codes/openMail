@@ -176,6 +176,7 @@ pub fn run() {
             commands::ai_test_connection,
             commands::ai_digest_messages,
             commands::ai_compose_draft,
+            commands::ai_translate_message,
         ])
         .run(tauri::generate_context!())
         .expect("error while running openMail application");

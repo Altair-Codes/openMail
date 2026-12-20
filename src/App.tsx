@@ -199,6 +199,12 @@ export default function App() {
           <MessageReaderPane
             onOpenAddAccount={() => setWizardOpen(true)}
             onEnableDemo={() => void setDemoMode(true)}
+            onOpenAiSettings={() => {
+              setSettingsTargetAcc(null);
+              setSettingsInitialTab('ai');
+              setSettingsAutoTest(false);
+              setSettingsOpen(true);
+            }}
           />
         ) : (
           <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -228,6 +234,12 @@ export default function App() {
             <MessageReaderPane
               onOpenAddAccount={() => setWizardOpen(true)}
               onEnableDemo={() => void setDemoMode(true)}
+              onOpenAiSettings={() => {
+                setSettingsTargetAcc(null);
+                setSettingsInitialTab('ai');
+                setSettingsAutoTest(false);
+                setSettingsOpen(true);
+              }}
             />
           </div>
         )}

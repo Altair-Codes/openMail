@@ -304,6 +304,23 @@ export interface AiComposeDraft {
   model: string;
 }
 
+export type AiTranslateTargetLang = 'zh-CN' | 'en' | 'ja' | 'ko';
+
+export interface AiTranslateInput {
+  messageId: string;
+  targetLang: AiTranslateTargetLang;
+  providerId: string | null;
+}
+
+export interface AiTranslateResult {
+  messageId: string;
+  targetLang: string;
+  translatedSubject: string;
+  translatedBody: string;
+  providerName: string;
+  model: string;
+}
+
 export interface AppSettings {
   theme: 'system' | 'light' | 'dark';
   sidebarWidth: number;

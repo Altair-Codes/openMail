@@ -181,11 +181,24 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount, onOpenAiDigest }: T
         {hasAccounts && (
           <button
             type="button"
+            disabled={syncing}
+            aria-label={syncing ? '正在刷新邮件' : '刷新邮件'}
+            aria-busy={syncing}
             onClick={() => void syncNow(selectedAccountId)}
-            title="立即同步全部或当前账号"
-            className="p-1.5 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 text-zinc-700 dark:text-zinc-200 transition cursor-pointer"
+            title={
+              syncing
+                ? '正在同步邮件...'
+                : selectedAccountId
+                  ? '刷新当前账号邮件 (Ctrl/⌘+R)'
+                  : '刷新全部账号邮件 (Ctrl/⌘+R)'
+            }
+            className={`p-1.5 rounded-lg transition ${
+              syncing
+                ? 'bg-[#007aff]/12 dark:bg-sky-400/15 text-[#007aff] dark:text-sky-300 cursor-wait'
+                : 'hover:bg-black/6 dark:hover:bg-white/10 text-zinc-700 dark:text-zinc-200 cursor-pointer'
+            }`}
           >
-            <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin text-[#007aff]' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
           </button>
         )}
 

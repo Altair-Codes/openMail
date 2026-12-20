@@ -12,6 +12,7 @@ const KEYRING_SERVICE: &str = "openmail";
 const MASTER_KEY_ACCOUNT: &str = "__master_db_key__";
 const GMAIL_CLIENT_ACCOUNT: &str = "__gmail_oauth_client__";
 const VAULT_PIN_ACCOUNT: &str = "__vault_unlock_pin__";
+const REMOTE_SYNC_ACCOUNT: &str = "__remote_sync_secret__";
 const AI_KEY_PREFIX: &str = "__ai_api_key__:";
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -48,6 +49,21 @@ impl std::fmt::Debug for GmailOAuthClientSecret {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, Default, Zeroize, ZeroizeOnDrop)]
+pub struct RemoteSyncSecret {
+    pub password: Option<String>,
+    pub passphrase: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteSyncSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteSyncSecret")
+            .field("has_password", &self.password.is_some())
+            .field("has_passphrase", &self.passphrase.is_some())
+            .finish()
+    }
+}
+
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MasterKey(pub [u8; 32]);
 
@@ -74,6 +90,9 @@ pub trait VaultStore: Send + Sync {
     fn save_ai_api_key(&self, provider_id: &str, api_key: &str) -> AppResult<()>;
     fn load_ai_api_key(&self, provider_id: &str) -> AppResult<Option<Zeroizing<String>>>;
     fn delete_ai_api_key(&self, provider_id: &str) -> AppResult<()>;
+    fn save_remote_sync_secret(&self, secret: &RemoteSyncSecret) -> AppResult<()>;
+    fn load_remote_sync_secret(&self) -> AppResult<Option<RemoteSyncSecret>>;
+    fn delete_remote_sync_secret(&self) -> AppResult<()>;
 }
 
 pub struct KeyringVault;
@@ -233,6 +252,29 @@ impl VaultStore for KeyringVault {
         let key_name = self.credential_key_for_account(&format!("{AI_KEY_PREFIX}{provider_id}"));
         self.raw_delete(&key_name)
     }
+
+    fn save_remote_sync_secret(&self, secret: &RemoteSyncSecret) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(REMOTE_SYNC_ACCOUNT);
+        let json = Zeroizing::new(
+            serde_json::to_string(secret).map_err(|e| AppError::Crypto(e.to_string()))?,
+        );
+        self.raw_set(&key_name, &json)
+    }
+
+    fn load_remote_sync_secret(&self) -> AppResult<Option<RemoteSyncSecret>> {
+        let key_name = self.credential_key_for_account(REMOTE_SYNC_ACCOUNT);
+        if let Some(json) = self.raw_get(&key_name)? {
+            let parsed: RemoteSyncSecret =
+                serde_json::from_str(&json).map_err(|e| AppError::Crypto(e.to_string()))?;
+            return Ok(Some(parsed));
+        }
+        Ok(None)
+    }
+
+    fn delete_remote_sync_secret(&self) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(REMOTE_SYNC_ACCOUNT);
+        self.raw_delete(&key_name)
+    }
 }
 
 /// Deterministic in-memory vault for automated unit/integration tests without touching OS Keychain
@@ -347,6 +389,33 @@ impl VaultStore for MemoryVault {
 
     fn delete_ai_api_key(&self, provider_id: &str) -> AppResult<()> {
         let key_name = self.credential_key_for_account(&format!("{AI_KEY_PREFIX}{provider_id}"));
+        let mut guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        guard.remove(&key_name);
+        Ok(())
+    }
+
+    fn save_remote_sync_secret(&self, secret: &RemoteSyncSecret) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(REMOTE_SYNC_ACCOUNT);
+        let json = Zeroizing::new(
+            serde_json::to_string(secret).map_err(|e| AppError::Crypto(e.to_string()))?,
+        );
+        let mut guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        guard.insert(key_name, json.to_string());
+        Ok(())
+    }
+
+    fn load_remote_sync_secret(&self) -> AppResult<Option<RemoteSyncSecret>> {
+        let key_name = self.credential_key_for_account(REMOTE_SYNC_ACCOUNT);
+        let guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        if let Some(raw) = guard.get(&key_name) {
+            let parsed = serde_json::from_str(raw).map_err(|e| AppError::Crypto(e.to_string()))?;
+            return Ok(Some(parsed));
+        }
+        Ok(None)
+    }
+
+    fn delete_remote_sync_secret(&self) -> AppResult<()> {
+        let key_name = self.credential_key_for_account(REMOTE_SYNC_ACCOUNT);
         let mut guard = self.map.lock().map_err(|e| AppError::Internal(e.to_string()))?;
         guard.remove(&key_name);
         Ok(())

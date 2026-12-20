@@ -22,7 +22,7 @@ export interface PendingAppUpdate extends UpdateInfo {
   close: () => Promise<void>;
 }
 
-export const FALLBACK_APP_VERSION = '0.1.13';
+export const FALLBACK_APP_VERSION = '0.1.14';
 
 function normalizeUpdaterProxyUrl(raw: string): string {
   const trimmed = raw.trim();

@@ -14,7 +14,6 @@ import {
   Reply,
   ReplyAll,
   Search,
-  Settings,
   Sparkles,
   Square,
   Sun,
@@ -32,7 +31,7 @@ interface TitleBarProps {
   onOpenAiDigest?: () => void;
 }
 
-export function TitleBar({ onOpenSettings, onOpenAddAccount, onOpenAiDigest }: TitleBarProps) {
+export function TitleBar({ onOpenSettings, onOpenAiDigest }: TitleBarProps) {
   const {
     settings,
     accounts,
@@ -223,16 +222,6 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount, onOpenAiDigest }: T
             <span>{aiDigestJob ? '摘要生成中...' : 'AI 摘要'}</span>
           </button>
         )}
-
-        {settings.demoMode && (
-          <button
-            type="button"
-            onClick={onOpenAddAccount}
-            className="ml-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/25 hover:bg-amber-500/25 transition cursor-pointer"
-          >
-            Demo 模式 · 接入真实邮箱
-          </button>
-        )}
       </div>
 
       {/* Center: Quick message actions + Search (shown when accounts exist) */}
@@ -388,15 +377,6 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount, onOpenAiDigest }: T
           className="p-1.5 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 text-zinc-600 dark:text-zinc-300 transition cursor-pointer"
         >
           {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          title="系统设置、代理与账户管理"
-          className="p-1.5 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 text-zinc-600 dark:text-zinc-300 transition cursor-pointer"
-        >
-          <Settings className="w-4 h-4" />
         </button>
 
         {showWinControls && (

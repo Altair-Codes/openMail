@@ -350,6 +350,56 @@ export interface AiTranslateResult {
   model: string;
 }
 
+export interface SavedContact {
+  email: string;
+  displayName: string;
+  useCount: number;
+  lastUsedAt: number;
+}
+
+export interface RemoteSyncConfig {
+  enabled: boolean;
+  serverUrl: string;
+  remoteDir: string;
+  username: string;
+  proxyUrl: string | null;
+  autoPullOnStartup: boolean;
+  passwordConfigured: boolean;
+  passphraseConfigured: boolean;
+  lastSyncAt: number | null;
+  lastSyncStatus: string | null;
+}
+
+export interface SaveRemoteSyncInput {
+  enabled: boolean;
+  serverUrl: string;
+  remoteDir: string;
+  username: string;
+  password: string | null;
+  passphrase: string | null;
+  proxyUrl: string | null;
+  autoPullOnStartup: boolean;
+}
+
+export interface RemoteSyncTestResult {
+  ok: boolean;
+  latencyMs: number;
+  remoteFileUrl: string;
+  remoteSnapshotExists: boolean;
+  message: string;
+}
+
+export interface RemoteSyncActionResult {
+  ok: boolean;
+  direction: 'push' | 'pull' | string;
+  syncedAt: number;
+  accountsCount: number;
+  aiProvidersCount: number;
+  contactsCount: number;
+  digestsCount: number;
+  message: string;
+}
+
 export interface AppSettings {
   theme: 'system' | 'light' | 'dark';
   sidebarWidth: number;
@@ -365,6 +415,7 @@ export interface AppSettings {
   activeAiProviderId: string | null;
   aiProviders: AiProviderConfig[];
   categoryOrder: MessageCategory[];
+  remoteSync: RemoteSyncConfig;
 }
 
 export interface ProviderPreset {

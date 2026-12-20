@@ -21,12 +21,26 @@ import type {
   AiComposeTone,
   AppSettings,
   ComposeAttachmentInput,
+  SavedContact,
 } from '../../types/mail';
 import {
   EMAIL_ADDRESS_RE,
   RecipientChipsInput,
+  type RecipientSuggestion,
   splitAddressTokens,
 } from './RecipientChipsInput';
+
+const ENTER_CONFIRM_SEND_KEY = 'openmail.composeEnterSend.v1';
+
+function loadEnterConfirmSend(): boolean {
+  try {
+    const raw = localStorage.getItem(ENTER_CONFIRM_SEND_KEY);
+    if (raw === null) return true;
+    return raw !== 'false';
+  } catch {
+    return true;
+  }
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -97,8 +111,10 @@ export function ComposeWindow() {
 
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
+  const [savedContacts, setSavedContacts] = useState<SavedContact[]>([]);
   const [senderId, setSenderId] = useState<string>('');
   const [senderMenuOpen, setSenderMenuOpen] = useState(false);
+  const [senderHighlightIdx, setSenderHighlightIdx] = useState(0);
   const [toRecipients, setToRecipients] = useState<string[]>([]);
   const [toDraft, setToDraft] = useState('');
   const [ccRecipients, setCcRecipients] = useState<string[]>([]);
@@ -111,7 +127,11 @@ export function ComposeWindow() {
   const [inReplyTo, setInReplyTo] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<ComposeAttachmentInput[]>([]);
   const [sending, setSending] = useState(false);
+  const [confirmSendOpen, setConfirmSendOpen] = useState(false);
+  const [enterToConfirmSend, setEnterToConfirmSend] = useState<boolean>(loadEnterConfirmSend);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const sendingRef = useRef(false);
+  const senderOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   // AI Compose assistant states
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
@@ -137,8 +157,12 @@ export function ComposeWindow() {
         setAiProviderId(preferredAi.id);
       }
 
-      const list = await mailApi.accountsList(s.demoMode);
+      const [list, contacts] = await Promise.all([
+        mailApi.accountsList(s.demoMode),
+        mailApi.contactsList(s.demoMode).catch(() => [] as SavedContact[]),
+      ]);
       setAccounts(list);
+      setSavedContacts(contacts);
 
       let chosen =
         list.find((a) => a.id === initialAccountId) ??
@@ -206,11 +230,72 @@ export function ComposeWindow() {
     setStatusBanner(`已切换发件账号：${label}`);
   }, []);
 
+  const recipientSuggestions = useMemo<RecipientSuggestion[]>(() => {
+    const ownEmails = new Set(accounts.map((a) => a.email.trim().toLowerCase()));
+    const accountItems: RecipientSuggestion[] = accounts.map((a) => ({
+      email: a.email,
+      displayName: a.displayName,
+      colorHex: a.colorHex,
+      source: 'account',
+    }));
+    const contactItems: RecipientSuggestion[] = savedContacts
+      .filter((c) => !ownEmails.has(c.email.trim().toLowerCase()))
+      .map((c) => ({
+        email: c.email,
+        displayName: c.displayName,
+        colorHex: '#10b981',
+        source: 'contact',
+      }));
+    return [...accountItems, ...contactItems];
+  }, [accounts, savedContacts]);
+
+  const handleDeleteSavedContact = useCallback(
+    (email: string) => {
+      const target = email.trim().toLowerCase();
+      setSavedContacts((prev) => prev.filter((c) => c.email.trim().toLowerCase() !== target));
+      if (settings) {
+        void mailApi.contactsDelete(email, settings.demoMode).catch(() => undefined);
+      }
+      setStatusBanner(`已移除常用联系人：${email}`);
+    },
+    [settings],
+  );
+
+  const openSenderMenu = useCallback(() => {
+    setSenderHighlightIdx(selectedAccountIdx >= 0 ? selectedAccountIdx : 0);
+    setSenderMenuOpen(true);
+  }, [selectedAccountIdx]);
+
+  useEffect(() => {
+    if (!senderMenuOpen) return;
+    senderOptionRefs.current[senderHighlightIdx]?.scrollIntoView?.({ block: 'nearest' });
+  }, [senderMenuOpen, senderHighlightIdx]);
+
   useEffect(() => {
     if (!senderMenuOpen) return;
     const close = () => setSenderMenuOpen(false);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
+      if (accounts.length === 0) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        setSenderHighlightIdx((prev) => (prev + 1) % accounts.length);
+        return;
+      }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setSenderHighlightIdx((prev) => (prev - 1 + accounts.length) % accounts.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        const picked = accounts[senderHighlightIdx];
+        if (picked) switchSenderAccount(picked);
+      }
     };
     window.addEventListener('pointerdown', close);
     window.addEventListener('keydown', onKey);
@@ -218,7 +303,7 @@ export function ComposeWindow() {
       window.removeEventListener('pointerdown', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [senderMenuOpen]);
+  }, [senderMenuOpen, accounts, senderHighlightIdx, switchSenderAccount]);
 
   // Live sync when accounts are reordered in main window (updates dropdown & Alt+1~9 slots)
   useEffect(() => {
@@ -331,8 +416,8 @@ export function ComposeWindow() {
     setStatusBanner('已撤销 AI 生成，恢复原有草稿');
   };
 
-  const handleSend = async () => {
-    if (!selectedAccount || !settings) return;
+  const requestSendConfirmation = useCallback(() => {
+    if (sendingRef.current || !selectedAccount || !settings) return;
     const to = dedupeAddresses([...toRecipients, ...splitAddressTokens(toDraft)]);
     const cc = dedupeAddresses([...ccRecipients, ...splitAddressTokens(ccDraft)]);
     setToRecipients(to);
@@ -349,6 +434,28 @@ export function ComposeWindow() {
       setStatusBanner(`收件人邮箱格式无效：${invalidAddr}`);
       return;
     }
+    setStatusBanner(null);
+    setConfirmSendOpen(true);
+  }, [ccDraft, ccRecipients, selectedAccount, settings, toDraft, toRecipients]);
+
+  const handleConfirmSend = useCallback(async () => {
+    if (sendingRef.current || !selectedAccount || !settings) return;
+    const to = dedupeAddresses([...toRecipients, ...splitAddressTokens(toDraft)]);
+    const cc = dedupeAddresses([...ccRecipients, ...splitAddressTokens(ccDraft)]);
+    if (to.length === 0) {
+      setConfirmSendOpen(false);
+      setStatusBanner('请填写至少一个有效的收件人邮箱地址');
+      return;
+    }
+    const invalidAddr = [...to, ...cc].find((addr) => !EMAIL_ADDRESS_RE.test(addr));
+    if (invalidAddr) {
+      setConfirmSendOpen(false);
+      setStatusBanner(`收件人邮箱格式无效：${invalidAddr}`);
+      return;
+    }
+
+    sendingRef.current = true;
+    setConfirmSendOpen(false);
     setSending(true);
     try {
       const bodyHtml = `<div style="font-family:-apple-system,sans-serif;line-height:1.65;">${escapeHtml(body).replace(/\n/g, '<br/>')}${
@@ -370,6 +477,14 @@ export function ComposeWindow() {
         settings.demoMode,
       );
 
+      // Refresh contacts cache so newly sent external recipients are available immediately
+      const refreshedContacts = await mailApi
+        .contactsList(settings.demoMode)
+        .catch(() => null);
+      if (refreshedContacts) {
+        setSavedContacts(refreshedContacts);
+      }
+
       setStatusBanner('已加入异步发信队列并投递完成');
       setTimeout(() => {
         if (isTauriEnvironment()) {
@@ -380,7 +495,48 @@ export function ComposeWindow() {
       }, 650);
     } catch (err) {
       setStatusBanner(err instanceof Error ? err.message : String(err));
+      sendingRef.current = false;
       setSending(false);
+    }
+  }, [
+    attachments,
+    body,
+    ccDraft,
+    ccRecipients,
+    inReplyTo,
+    quotedHtml,
+    selectedAccount,
+    settings,
+    signature,
+    subject,
+    toDraft,
+    toRecipients,
+  ]);
+
+  useEffect(() => {
+    if (!confirmSendOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setConfirmSendOpen(false);
+        return;
+      }
+      if (e.key === 'Enter' && !e.repeat) {
+        e.preventDefault();
+        void handleConfirmSend();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [confirmSendOpen, handleConfirmSend]);
+
+  const toggleEnterToConfirmSend = (checked: boolean) => {
+    setEnterToConfirmSend(checked);
+    try {
+      localStorage.setItem(ENTER_CONFIRM_SEND_KEY, String(checked));
+    } catch {
+      // ignore storage errors
     }
   };
 
@@ -392,16 +548,6 @@ export function ComposeWindow() {
         className="h-12 shrink-0 flex items-center justify-between px-4 border-b border-black/8 dark:border-white/10 bg-zinc-50/90 dark:bg-zinc-900/90 backdrop-blur-md"
       >
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={sending || !selectedAccount}
-            onClick={() => void handleSend()}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#007aff] hover:bg-[#0066d6] disabled:opacity-50 text-white text-xs font-medium shadow-xs transition cursor-pointer"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>{sending ? '投递中...' : '发送'}</span>
-          </button>
-
           <label className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer">
             <Paperclip className="w-3.5 h-3.5" />
             <span>添加附件</span>
@@ -556,7 +702,22 @@ export function ComposeWindow() {
               data-account-id={senderId}
               disabled={accounts.length === 0}
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => setSenderMenuOpen((v) => !v)}
+              onClick={() => {
+                if (senderMenuOpen) {
+                  setSenderMenuOpen(false);
+                } else {
+                  openSenderMenu();
+                }
+              }}
+              onKeyDown={(e) => {
+                if (accounts.length === 0) return;
+                if (!senderMenuOpen) {
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    openSenderMenu();
+                  }
+                }
+              }}
               className="w-full h-9 px-3 rounded-xl bg-white dark:bg-zinc-900 border border-black/10 dark:border-white/12 hover:border-[#007aff]/50 flex items-center justify-between gap-2 text-xs transition cursor-pointer disabled:opacity-50"
             >
               {selectedAccount ? (
@@ -625,49 +786,76 @@ export function ComposeWindow() {
                 className="absolute left-0 right-0 top-full mt-1.5 z-50 max-h-72 overflow-y-auto mac-scrollbar py-1.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-black/10 dark:border-white/12 shadow-2xl text-xs"
               >
                 {accounts.map((acc, idx) => {
-                  const active = acc.id === senderId;
+                  const isCurrent = acc.id === senderId;
+                  const isHighlighted = idx === senderHighlightIdx;
                   const badge = providerBadgeMeta(acc.provider);
                   const { primary, secondary } = formatAccountPrimaryLabel(acc);
                   return (
                     <button
                       key={acc.id}
+                      ref={(el) => {
+                        senderOptionRefs.current[idx] = el;
+                      }}
                       type="button"
                       role="option"
-                      aria-selected={active}
+                      aria-selected={isHighlighted}
+                      onMouseEnter={() => setSenderHighlightIdx(idx)}
                       onClick={() => switchSenderAccount(acc)}
-                      className={`w-full px-3 py-2 flex items-center gap-2.5 text-left transition cursor-pointer ${
-                        active
-                          ? 'bg-[#007aff]/10 dark:bg-sky-400/15 text-[#007aff] dark:text-sky-200'
-                          : 'hover:bg-black/5 dark:hover:bg-white/8 text-zinc-800 dark:text-zinc-100'
+                      className={`w-full px-3 py-2 flex items-center gap-2.5 text-left transition-colors cursor-pointer ${
+                        isHighlighted
+                          ? 'bg-[#007aff] text-white'
+                          : 'text-zinc-800 dark:text-zinc-100'
                       }`}
                     >
                       <span
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: acc.colorHex }}
                       />
-                      <span className="w-10 font-mono text-[10.5px] text-zinc-400 shrink-0">
+                      <span
+                        className={`w-10 font-mono text-[10.5px] shrink-0 ${
+                          isHighlighted ? 'text-white/80' : 'text-zinc-400'
+                        }`}
+                      >
                         {idx < 9 ? `Alt+${idx + 1}` : `#${idx + 1}`}
                       </span>
                       <span
-                        className={`px-1.5 py-0.2 rounded text-[10px] font-semibold border shrink-0 ${badge.cls}`}
+                        className={`px-1.5 py-0.2 rounded text-[10px] font-semibold border shrink-0 ${
+                          isHighlighted ? 'bg-white/20 text-white border-white/30' : badge.cls
+                        }`}
                       >
                         {badge.label}
                       </span>
                       <span className="flex-1 min-w-0 truncate">
                         <span className="font-medium">{primary}</span>
                         {secondary && (
-                          <span className="ml-1.5 text-[11px] text-zinc-400 dark:text-zinc-500">
+                          <span
+                            className={`ml-1.5 text-[11px] ${
+                              isHighlighted ? 'text-white/80' : 'text-zinc-400 dark:text-zinc-500'
+                            }`}
+                          >
                             {secondary}
                           </span>
                         )}
                       </span>
                       {settings?.defaultSendAccountId === acc.id && (
-                        <span className="px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
+                        <span
+                          className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium shrink-0 ${
+                            isHighlighted
+                              ? 'bg-white/25 text-white'
+                              : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          }`}
+                        >
                           默认
                         </span>
                       )}
                       <span className="w-4 flex justify-center shrink-0">
-                        {active && <Check className="w-3.5 h-3.5 text-[#007aff]" />}
+                        {isCurrent && (
+                          <Check
+                            className={`w-3.5 h-3.5 ${
+                              isHighlighted ? 'text-white' : 'text-[#007aff]'
+                            }`}
+                          />
+                        )}
                       </span>
                     </button>
                   );
@@ -684,16 +872,16 @@ export function ComposeWindow() {
           <span className="text-zinc-500 w-12 shrink-0 pt-1.5">收件人</span>
           <RecipientChipsInput
             label="收件人邮箱"
-            placeholder="输入邮箱地址后按回车确认（支持粘贴多个）"
+            placeholder="输入邮箱地址后按回车确认（↓键展开账号与常用联系人）"
             recipients={toRecipients}
             draft={toDraft}
-            suggestions={accounts.map((a) => ({
-              email: a.email,
-              displayName: a.displayName,
-              colorHex: a.colorHex,
-            }))}
+            suggestions={recipientSuggestions}
             onChangeRecipients={setToRecipients}
             onChangeDraft={setToDraft}
+            onDeleteSuggestion={handleDeleteSavedContact}
+            onEmptyEnter={() => {
+              if (enterToConfirmSend) requestSendConfirmation();
+            }}
           />
           {!showCc && (
             <button
@@ -714,13 +902,13 @@ export function ComposeWindow() {
               placeholder="输入抄送邮箱后按回车确认（可选）"
               recipients={ccRecipients}
               draft={ccDraft}
-              suggestions={accounts.map((a) => ({
-                email: a.email,
-                displayName: a.displayName,
-                colorHex: a.colorHex,
-              }))}
+              suggestions={recipientSuggestions}
               onChangeRecipients={setCcRecipients}
               onChangeDraft={setCcDraft}
+              onDeleteSuggestion={handleDeleteSavedContact}
+              onEmptyEnter={() => {
+                if (enterToConfirmSend) requestSendConfirmation();
+              }}
             />
           </div>
         )}
@@ -731,6 +919,21 @@ export function ComposeWindow() {
             type="text"
             value={subject}
             onChange={(e) => setSubject(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.repeat) return;
+              if (
+                ((e.metaKey || e.ctrlKey) && e.key === 'Enter') ||
+                (enterToConfirmSend &&
+                  e.key === 'Enter' &&
+                  !e.shiftKey &&
+                  !e.metaKey &&
+                  !e.ctrlKey &&
+                  !e.altKey)
+              ) {
+                e.preventDefault();
+                requestSendConfirmation();
+              }
+            }}
             placeholder="输入邮件主题..."
             className="flex-1 bg-transparent focus:outline-none font-medium text-zinc-900 dark:text-zinc-100"
           />
@@ -764,6 +967,27 @@ export function ComposeWindow() {
         <textarea
           value={body}
           onChange={(e) => setBody(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.repeat) return;
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              e.preventDefault();
+              e.stopPropagation();
+              requestSendConfirmation();
+              return;
+            }
+            if (
+              enterToConfirmSend &&
+              e.key === 'Enter' &&
+              !e.shiftKey &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.altKey
+            ) {
+              e.preventDefault();
+              e.stopPropagation();
+              requestSendConfirmation();
+            }
+          }}
           placeholder="在这里输入正文内容..."
           className="flex-1 min-h-[200px] w-full resize-none bg-transparent text-sm leading-relaxed focus:outline-none select-text"
         />
@@ -785,11 +1009,131 @@ export function ComposeWindow() {
         </div>
       </div>
 
+      {/* Bottom Send Bar */}
+      <footer className="px-4 py-2.5 shrink-0 border-t border-black/8 dark:border-white/10 bg-zinc-50/90 dark:bg-zinc-900/90 backdrop-blur-md flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 text-[11px] text-zinc-500 dark:text-zinc-400 min-w-0">
+          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none shrink-0">
+            <input
+              type="checkbox"
+              checked={enterToConfirmSend}
+              onChange={(e) => toggleEnterToConfirmSend(e.target.checked)}
+              className="rounded border-black/20 dark:border-white/20"
+            />
+            <span>Enter 发送确认（Shift+Enter 换行）</span>
+          </label>
+          <span className="hidden sm:inline truncate">
+            收件人 {toRecipients.length}
+            {ccRecipients.length > 0 ? ` · 抄送 ${ccRecipients.length}` : ''}
+            {attachments.length > 0 ? ` · 附件 ${attachments.length}` : ''}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          data-testid="compose-send-btn"
+          disabled={sending || !selectedAccount}
+          onClick={requestSendConfirmation}
+          className="flex items-center gap-1.5 px-5 py-2 rounded-xl bg-[#007aff] hover:bg-[#0066d6] disabled:opacity-50 text-white text-xs font-semibold shadow-sm transition cursor-pointer shrink-0"
+        >
+          <Send className="w-3.5 h-3.5" />
+          <span>{sending ? '投递中...' : '发送'}</span>
+        </button>
+      </footer>
+
       {/* Status Toast */}
       {statusBanner && (
         <div className="px-4 py-2 border-t border-black/8 dark:border-white/10 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
           <span>{statusBanner}</span>
+        </div>
+      )}
+
+      {/* Send Confirmation Dialog */}
+      {confirmSendOpen && selectedAccount && (
+        <div
+          data-testid="compose-send-confirm-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="确认发送邮件"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setConfirmSendOpen(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-zinc-900 border border-black/10 dark:border-white/12 shadow-2xl overflow-hidden text-xs">
+            <div className="px-5 py-3.5 border-b border-black/8 dark:border-white/10 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Send className="w-4 h-4 text-[#007aff]" />
+                <h3 className="text-sm font-semibold">确认发送邮件</h3>
+              </div>
+              <button
+                type="button"
+                aria-label="取消发送确认"
+                onClick={() => setConfirmSendOpen(false)}
+                className="p-1 rounded-lg hover:bg-black/6 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-2.5 text-zinc-700 dark:text-zinc-200">
+              <div className="flex items-start gap-2.5">
+                <span className="w-12 text-zinc-400 shrink-0">发件人</span>
+                <span className="font-medium break-all">
+                  {selectedAccount.email}
+                  <span
+                    className={`ml-1.5 px-1.5 py-0.2 rounded text-[10px] font-semibold border ${providerBadgeMeta(selectedAccount.provider).cls}`}
+                  >
+                    {providerBadgeMeta(selectedAccount.provider).label}
+                  </span>
+                </span>
+              </div>
+              <div className="flex items-start gap-2.5">
+                <span className="w-12 text-zinc-400 shrink-0">收件人</span>
+                <span className="break-all font-medium">{toRecipients.join(', ')}</span>
+              </div>
+              {ccRecipients.length > 0 && (
+                <div className="flex items-start gap-2.5">
+                  <span className="w-12 text-zinc-400 shrink-0">抄送</span>
+                  <span className="break-all">{ccRecipients.join(', ')}</span>
+                </div>
+              )}
+              <div className="flex items-start gap-2.5">
+                <span className="w-12 text-zinc-400 shrink-0">主题</span>
+                <span className="break-all font-medium">{subject.trim() || '(无主题)'}</span>
+              </div>
+              {attachments.length > 0 && (
+                <div className="flex items-start gap-2.5">
+                  <span className="w-12 text-zinc-400 shrink-0">附件</span>
+                  <span>{attachments.length} 个文件</span>
+                </div>
+              )}
+              <div className="pt-2 text-[11px] text-zinc-400">
+                按 <kbd className="px-1 py-0.5 rounded bg-black/5 dark:bg-white/10 font-mono">Enter</kbd> 立即发送 · 按{' '}
+                <kbd className="px-1 py-0.5 rounded bg-black/5 dark:bg-white/10 font-mono">Esc</kbd> 返回修改
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-black/8 dark:border-white/10 bg-zinc-50/70 dark:bg-zinc-900/70 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmSendOpen(false)}
+                className="px-3.5 py-1.5 rounded-lg border border-black/12 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/8 text-zinc-700 dark:text-zinc-200 cursor-pointer"
+              >
+                返回修改
+              </button>
+              <button
+                type="button"
+                autoFocus
+                data-testid="compose-confirm-send-btn"
+                onClick={() => void handleConfirmSend()}
+                className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#007aff] hover:bg-[#0066d6] text-white font-semibold cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>确认发送</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

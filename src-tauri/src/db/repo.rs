@@ -8,8 +8,8 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AccountSummary, AppSettings, AttachmentMeta, BulkDeleteMessagesInput, ComposeAttachmentInput,
     EmailParticipant, FolderSummary, MarkAllReadInput, MessageDetail, MessageListQuery,
-    MessageSummary, OutboxItem, PagedMessages, SavedAiDigest, SendEmailInput, UpdateAccountInput,
-    WindowBoundsState,
+    MessageSummary, OutboxItem, PagedMessages, SavedAiDigest, SavedContact, SendEmailInput,
+    UpdateAccountInput, WindowBoundsState,
 };
 use crate::security::file_crypto::FileCrypto;
 
@@ -1678,6 +1678,139 @@ impl Database {
     pub fn delete_ai_digest(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
         conn.execute("DELETE FROM ai_digests WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn upsert_contacts(&self, emails: &[String]) -> AppResult<()> {
+        if emails.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        let mut own_emails = HashSet::new();
+        {
+            let mut stmt = conn.prepare("SELECT email FROM accounts")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let email: String = row.get(0)?;
+                own_emails.insert(email.trim().to_lowercase());
+            }
+        }
+        let now = chrono::Utc::now().timestamp();
+        for raw in emails {
+            let trimmed = raw.trim();
+            let Some((_, domain)) = trimmed.split_once('@') else {
+                continue;
+            };
+            if trimmed.contains(' ') || !domain.contains('.') {
+                continue;
+            }
+            let normalized = trimmed.to_lowercase();
+            if own_emails.contains(&normalized) {
+                continue;
+            }
+            let existing_key: Option<String> = conn
+                .query_row(
+                    "SELECT email FROM contacts WHERE LOWER(email) = LOWER(?1) LIMIT 1",
+                    params![normalized],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(key) = existing_key {
+                conn.execute(
+                    "UPDATE contacts SET use_count = use_count + 1, last_used_at = ?2 WHERE email = ?1",
+                    params![key, now],
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO contacts (email, display_name, use_count, last_used_at) VALUES (?1, '', 1, ?2)",
+                    params![normalized, now],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn upsert_contact_record(&self, contact: &SavedContact) -> AppResult<()> {
+        let trimmed = contact.email.trim();
+        let Some((_, domain)) = trimmed.split_once('@') else {
+            return Ok(());
+        };
+        if trimmed.contains(' ') || !domain.contains('.') {
+            return Ok(());
+        }
+        let normalized = trimmed.to_lowercase();
+        let conn = self.lock()?;
+        let existing_key: Option<String> = conn
+            .query_row(
+                "SELECT email FROM contacts WHERE LOWER(email) = LOWER(?1) LIMIT 1",
+                params![normalized],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(key) = existing_key {
+            conn.execute(
+                "
+                UPDATE contacts SET
+                  display_name = CASE WHEN TRIM(display_name) = '' THEN ?2 ELSE display_name END,
+                  use_count = MAX(use_count, ?3),
+                  last_used_at = MAX(last_used_at, ?4)
+                WHERE email = ?1
+                ",
+                params![
+                    key,
+                    contact.display_name.trim(),
+                    contact.use_count.max(1),
+                    contact.last_used_at,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "
+                INSERT INTO contacts (email, display_name, use_count, last_used_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ",
+                params![
+                    normalized,
+                    contact.display_name.trim(),
+                    contact.use_count.max(1),
+                    contact.last_used_at,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_contacts(&self, limit: usize) -> AppResult<Vec<SavedContact>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT email, display_name, use_count, last_used_at
+            FROM contacts
+            ORDER BY last_used_at DESC, use_count DESC
+            LIMIT ?1
+            ",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], |r| {
+            Ok(SavedContact {
+                email: r.get(0)?,
+                display_name: r.get(1)?,
+                use_count: r.get(2)?,
+                last_used_at: r.get(3)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn delete_contact(&self, email: &str) -> AppResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM contacts WHERE LOWER(email) = LOWER(?1)",
+            params![email.trim()],
+        )?;
         Ok(())
     }
 }

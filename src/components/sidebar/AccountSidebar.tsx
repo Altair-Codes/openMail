@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Copy,
   FileEdit,
   Flag,
@@ -17,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Settings,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
@@ -36,6 +38,7 @@ const ACCOUNTS_COLLAPSED_STORAGE_KEY = 'openmail.sidebarAccountsCollapsed.v1';
 interface AccountSidebarProps {
   width: number;
   onOpenAddAccount: () => void;
+  onOpenSettings?: () => void;
   onSelectAccountSettings: (
     account: AccountSummary,
     opts?: { autoRunTest?: boolean },
@@ -160,6 +163,7 @@ function StatusTag({
 export function AccountSidebar({
   width,
   onOpenAddAccount,
+  onOpenSettings,
   onSelectAccountSettings,
 }: AccountSidebarProps) {
   const {
@@ -787,21 +791,49 @@ export function AccountSidebar({
         </section>
       </div>
 
-      {/* Bottom connection summary */}
+      {/* Bottom connection summary & settings trigger (bottom-left) */}
       {(() => {
         const onlineCount = accounts.filter(
           (a) => a.syncStatus === 'online' || a.syncStatus === 'syncing',
         ).length;
         const offlineCount = accounts.filter((a) => a.syncStatus === 'offline').length;
         const authErrorCount = accounts.filter((a) => a.syncStatus === 'auth_error').length;
+        const remoteSyncEnabled = Boolean(settings.remoteSync?.enabled);
         return (
-          <div className="px-3 py-2 border-t border-black/6 dark:border-white/8 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-between gap-2">
-            <span className="truncate">
+          <div className="px-2.5 py-2 border-t border-black/6 dark:border-white/8 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center gap-2">
+            {onOpenSettings && (
+              <button
+                type="button"
+                aria-label="系统设置"
+                title="系统设置、远程同步与账户管理"
+                onClick={onOpenSettings}
+                className="p-1.5 rounded-lg hover:bg-black/8 dark:hover:bg-white/10 text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white transition cursor-pointer shrink-0"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            )}
+            <span className="truncate flex-1 min-w-0">
               在线 {onlineCount}/{accounts.length}
               {offlineCount > 0 ? ` · ${offlineCount} 离线(心跳)` : ''}
               {authErrorCount > 0 ? ` · ${authErrorCount} 需核对` : ''}
             </span>
-            <span className="truncate max-w-[110px]">本地密钥库已加密</span>
+            <span
+              className={`inline-flex items-center gap-1 truncate max-w-[92px] px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0 ${
+                remoteSyncEnabled
+                  ? 'bg-[#007aff]/12 text-[#007aff] dark:text-sky-300'
+                  : 'text-zinc-500 dark:text-zinc-400'
+              }`}
+              title={
+                remoteSyncEnabled
+                  ? `已启用远程目录加密同步：${settings.remoteSync.serverUrl}`
+                  : '未配置远程同步，数据默认加密保存在本地 SQLCipher 与系统钥匙串'
+              }
+            >
+              {remoteSyncEnabled && <Cloud className="w-3 h-3 shrink-0" />}
+              <span className="truncate">
+                {remoteSyncEnabled ? '远程同步' : '本地已加密'}
+              </span>
+            </span>
           </div>
         );
       })()}

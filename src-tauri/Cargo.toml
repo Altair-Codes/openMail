@@ -1,6 +1,6 @@
 [package]
 name = "openmail"
-version = "0.1.13"
+version = "0.1.14"
 description = "openMail - Cross-platform multi-account email client with Win11 Mica & macOS Sequoia Mail aesthetics"
 authors = ["OpenMail"]
 edition = "2021"

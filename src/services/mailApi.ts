@@ -25,8 +25,13 @@ import type {
   OutboxDeliveryEventPayload,
   OutboxItem,
   PagedMessages,
+  RemoteSyncActionResult,
+  RemoteSyncConfig,
+  RemoteSyncTestResult,
   SavedAiDigest,
+  SavedContact,
   SaveAiProviderInput,
+  SaveRemoteSyncInput,
   SendEmailInput,
   UpdateAccountInput,
 } from '../types/mail';
@@ -50,6 +55,19 @@ const DEFAULT_CATEGORY_ORDER: MessageCategory[] = [
   'promotions',
 ];
 
+export const DEFAULT_REMOTE_SYNC_CONFIG: RemoteSyncConfig = {
+  enabled: false,
+  serverUrl: '',
+  remoteDir: '/openmail-sync',
+  username: '',
+  proxyUrl: null,
+  autoPullOnStartup: false,
+  passwordConfigured: false,
+  passphraseConfigured: false,
+  lastSyncAt: null,
+  lastSyncStatus: null,
+};
+
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'system',
   sidebarWidth: 268,
@@ -65,6 +83,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   activeAiProviderId: null,
   aiProviders: [],
   categoryOrder: [...DEFAULT_CATEGORY_ORDER],
+  remoteSync: { ...DEFAULT_REMOTE_SYNC_CONFIG },
 };
 
 // In-memory Sandbox state (only populated when demoMode is explicitly enabled)
@@ -73,6 +92,7 @@ class DemoSandbox {
   folders: FolderSummary[];
   messages: MessageDetail[];
   outbox: OutboxItem[];
+  contacts: SavedContact[] = [];
   vaultPin: string | null = null;
   accountPasswords: Map<string, string> = new Map();
 
@@ -105,6 +125,7 @@ class DemoSandbox {
 
   reset(populated = true) {
     this.vaultPin = null;
+    this.contacts = [];
     if (populated) {
       this.accounts = createDemoAccounts();
       this.folders = createDemoFolders(this.accounts);
@@ -170,15 +191,33 @@ function pickSandbox(demoMode: boolean): DemoSandbox | null {
 export function loadLocalSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS, categoryOrder: [...DEFAULT_CATEGORY_ORDER] };
+    if (!raw) {
+      return {
+        ...DEFAULT_SETTINGS,
+        categoryOrder: [...DEFAULT_CATEGORY_ORDER],
+        remoteSync: { ...DEFAULT_REMOTE_SYNC_CONFIG },
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     const catOrder =
       Array.isArray(parsed.categoryOrder) && parsed.categoryOrder.length === 4
         ? parsed.categoryOrder
         : [...DEFAULT_CATEGORY_ORDER];
-    return { ...DEFAULT_SETTINGS, ...parsed, categoryOrder: catOrder };
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      categoryOrder: catOrder,
+      remoteSync: {
+        ...DEFAULT_REMOTE_SYNC_CONFIG,
+        ...(parsed.remoteSync ?? {}),
+      },
+    };
   } catch {
-    return { ...DEFAULT_SETTINGS, categoryOrder: [...DEFAULT_CATEGORY_ORDER] };
+    return {
+      ...DEFAULT_SETTINGS,
+      categoryOrder: [...DEFAULT_CATEGORY_ORDER],
+      remoteSync: { ...DEFAULT_REMOTE_SYNC_CONFIG },
+    };
   }
 }
 
@@ -766,9 +805,170 @@ export const mailApi = {
         lastError: null,
         createdAt: Math.floor(Date.now() / 1000),
       });
+      // Mirror Rust backend behavior: auto-save external recipients/cc
+      const ownEmails = new Set(sb.accounts.map((a) => a.email.trim().toLowerCase()));
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const raw of [...payload.to, ...payload.cc]) {
+        const clean = raw.trim().toLowerCase();
+        if (!clean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) || ownEmails.has(clean)) {
+          continue;
+        }
+        const existing = sb.contacts.find((c) => c.email.toLowerCase() === clean);
+        if (existing) {
+          existing.useCount += 1;
+          existing.lastUsedAt = nowSec;
+        } else {
+          sb.contacts.unshift({
+            email: clean,
+            displayName: '',
+            useCount: 1,
+            lastUsedAt: nowSec,
+          });
+        }
+      }
       return id;
     }
     return invoke<string>('outbox_enqueue', { payload });
+  },
+
+  async contactsList(demoMode: boolean, limit = 200): Promise<SavedContact[]> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      return [...sb.contacts]
+        .sort((a, b) => b.lastUsedAt - a.lastUsedAt || b.useCount - a.useCount)
+        .slice(0, limit);
+    }
+    return invoke<SavedContact[]>('contacts_list', { limit });
+  },
+
+  async contactsDelete(email: string, demoMode: boolean): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const target = email.trim().toLowerCase();
+      sb.contacts = sb.contacts.filter((c) => c.email.toLowerCase() !== target);
+      return;
+    }
+    return invoke<void>('contacts_delete', { email });
+  },
+
+  async remoteSyncSave(payload: SaveRemoteSyncInput): Promise<AppSettings> {
+    if (!isTauriEnvironment()) {
+      const current = loadLocalSettings();
+      const nextServer = payload.serverUrl.trim();
+      const nextDir = payload.remoteDir.trim() || '/openmail-sync';
+      if (payload.enabled && !nextServer) {
+        throw new Error('启用远程同步前请填写远程服务器地址（WebDAV URL）');
+      }
+      const nextPass = payload.passphrase?.trim();
+      if (nextPass && nextPass.length < 6) {
+        throw new Error('端到端同步加密口令至少需要 6 个字符');
+      }
+      const passConfigured =
+        Boolean(nextPass) || Boolean(current.remoteSync.passphraseConfigured);
+      if (payload.enabled && !passConfigured) {
+        throw new Error('启用远程同步前请设置至少 6 位的端到端加密口令');
+      }
+      const pwdConfigured =
+        Boolean(payload.password?.trim()) ||
+        Boolean(current.remoteSync.passwordConfigured);
+      return saveLocalSettings({
+        remoteSync: {
+          enabled: payload.enabled,
+          serverUrl: nextServer,
+          remoteDir: nextDir,
+          username: payload.username.trim(),
+          proxyUrl: payload.proxyUrl?.trim() || null,
+          autoPullOnStartup: payload.autoPullOnStartup,
+          passwordConfigured: pwdConfigured,
+          passphraseConfigured: passConfigured,
+          lastSyncAt: current.remoteSync.lastSyncAt,
+          lastSyncStatus: current.remoteSync.lastSyncStatus,
+        },
+      });
+    }
+    return invoke<AppSettings>('remote_sync_save', { payload });
+  },
+
+  async remoteSyncClear(): Promise<AppSettings> {
+    if (!isTauriEnvironment()) {
+      return saveLocalSettings({
+        remoteSync: { ...DEFAULT_REMOTE_SYNC_CONFIG },
+      });
+    }
+    return invoke<AppSettings>('remote_sync_clear');
+  },
+
+  async remoteSyncTest(payload: SaveRemoteSyncInput): Promise<RemoteSyncTestResult> {
+    if (!isTauriEnvironment()) {
+      const base = payload.serverUrl.trim().replace(/\/+$/, '');
+      if (!/^https?:\/\//i.test(base)) {
+        throw new Error('远程同步服务器仅支持 http:// 或 https:// WebDAV 地址');
+      }
+      const dir = payload.remoteDir.trim().replace(/^\/+|\/+$/g, '');
+      const fileUrl = dir
+        ? `${base}/${dir}/openmail-sync-v1.enc`
+        : `${base}/openmail-sync-v1.enc`;
+      return {
+        ok: true,
+        latencyMs: 42,
+        remoteFileUrl: fileUrl,
+        remoteSnapshotExists: false,
+        message: '连接成功 (42ms) · 远程目录已就绪（测试环境模拟）',
+      };
+    }
+    return invoke<RemoteSyncTestResult>('remote_sync_test', { payload });
+  },
+
+  async remoteSyncPush(): Promise<RemoteSyncActionResult> {
+    if (!isTauriEnvironment()) {
+      const current = loadLocalSettings();
+      const now = Math.floor(Date.now() / 1000);
+      const message = '已上传加密同步快照（测试环境模拟）';
+      saveLocalSettings({
+        remoteSync: {
+          ...current.remoteSync,
+          lastSyncAt: now,
+          lastSyncStatus: message,
+        },
+      });
+      return {
+        ok: true,
+        direction: 'push',
+        syncedAt: now,
+        accountsCount: 0,
+        aiProvidersCount: current.aiProviders.length,
+        contactsCount: demoSandbox.contacts.length,
+        digestsCount: 0,
+        message,
+      };
+    }
+    return invoke<RemoteSyncActionResult>('remote_sync_push');
+  },
+
+  async remoteSyncPull(): Promise<RemoteSyncActionResult> {
+    if (!isTauriEnvironment()) {
+      const current = loadLocalSettings();
+      const now = Math.floor(Date.now() / 1000);
+      const message = '已从远程同步恢复（测试环境模拟）';
+      saveLocalSettings({
+        remoteSync: {
+          ...current.remoteSync,
+          lastSyncAt: now,
+          lastSyncStatus: message,
+        },
+      });
+      return {
+        ok: true,
+        direction: 'pull',
+        syncedAt: now,
+        accountsCount: 0,
+        aiProvidersCount: current.aiProviders.length,
+        contactsCount: demoSandbox.contacts.length,
+        digestsCount: 0,
+        message,
+      };
+    }
+    return invoke<RemoteSyncActionResult>('remote_sync_pull');
   },
 
   async outboxList(demoMode: boolean): Promise<OutboxItem[]> {

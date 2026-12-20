@@ -408,6 +408,66 @@ pub struct AiTranslateResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedContact {
+    pub email: String,
+    pub display_name: String,
+    pub use_count: i64,
+    pub last_used_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RemoteSyncConfig {
+    pub enabled: bool,
+    pub server_url: String,
+    pub remote_dir: String,
+    pub username: String,
+    pub proxy_url: Option<String>,
+    pub auto_pull_on_startup: bool,
+    pub password_configured: bool,
+    pub passphrase_configured: bool,
+    pub last_sync_at: Option<i64>,
+    pub last_sync_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveRemoteSyncInput {
+    pub enabled: bool,
+    pub server_url: String,
+    pub remote_dir: String,
+    pub username: String,
+    pub password: Option<String>,
+    pub passphrase: Option<String>,
+    pub proxy_url: Option<String>,
+    pub auto_pull_on_startup: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSyncTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub remote_file_url: String,
+    pub remote_snapshot_exists: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSyncActionResult {
+    pub ok: bool,
+    pub direction: String,
+    pub synced_at: i64,
+    pub accounts_count: usize,
+    pub ai_providers_count: usize,
+    pub contacts_count: usize,
+    pub digests_count: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub theme: String,
@@ -424,6 +484,7 @@ pub struct AppSettings {
     pub active_ai_provider_id: Option<String>,
     pub ai_providers: Vec<AiProviderConfig>,
     pub category_order: Vec<String>,
+    pub remote_sync: RemoteSyncConfig,
 }
 
 impl Default for AppSettings {
@@ -443,6 +504,7 @@ impl Default for AppSettings {
             active_ai_provider_id: None,
             ai_providers: Vec::new(),
             category_order: default_category_order(),
+            remote_sync: RemoteSyncConfig::default(),
         }
     }
 }

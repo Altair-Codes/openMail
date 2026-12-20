@@ -25,12 +25,18 @@ use crate::models::{
     AccountSummary, AiComposeDraft, AiComposeInput, AiDigestInput, AiDigestReport,
     AiProviderConfig, AiTestResult, AiTranslateInput, AiTranslateResult, AppPasswordAccountInput,
     AppSettings, BulkDeleteMessagesInput, FolderSummary, HealthReport, MarkAllReadInput,
-    MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages, SavedAiDigest,
-    SaveAiProviderInput, SendEmailInput, UpdateAccountInput,
+    MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages,
+    RemoteSyncActionResult, RemoteSyncConfig, RemoteSyncTestResult, SavedAiDigest, SavedContact,
+    SaveAiProviderInput, SaveRemoteSyncInput, SendEmailInput, UpdateAccountInput,
 };
 use crate::platform::window::open_compose_window;
+use crate::remote_sync::{
+    normalize_remote_paths, pull_remote_sync, push_remote_sync, test_remote_sync,
+};
 use crate::security::file_crypto::FileCrypto;
-use crate::security::vault::{AccountSecret, GmailOAuthClientSecret, VaultStore};
+use crate::security::vault::{
+    AccountSecret, GmailOAuthClientSecret, RemoteSyncSecret, VaultStore,
+};
 use crate::security::vault_lock::{VaultLockGuard, VaultPinRecord};
 
 pub struct AppState {
@@ -95,6 +101,25 @@ pub async fn settings_get(state: State<'_, AppState>) -> AppResult<AppSettings> 
         );
     }
     settings.vault_pin_configured = state.vault.load_vault_pin()?.is_some();
+    settings.demo_mode = false;
+    match state.vault.load_remote_sync_secret()? {
+        Some(secret) => {
+            settings.remote_sync.password_configured = secret
+                .password
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            settings.remote_sync.passphrase_configured = secret
+                .passphrase
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+        }
+        None => {
+            settings.remote_sync.password_configured = false;
+            settings.remote_sync.passphrase_configured = false;
+        }
+    }
     for provider in &mut settings.ai_providers {
         match state.vault.load_ai_api_key(&provider.id)? {
             Some(key) if !key.trim().is_empty() => {
@@ -115,8 +140,11 @@ pub async fn settings_update(
     state: State<'_, AppState>,
     mut settings: AppSettings,
 ) -> AppResult<AppSettings> {
+    let existing = state.db.load_app_settings()?;
     settings.sidebar_width = settings.sidebar_width.clamp(180, 340);
     settings.list_width = settings.list_width.clamp(260, 520);
+    settings.demo_mode = false;
+    settings.remote_sync = existing.remote_sync;
     state.db.save_app_settings(&settings)?;
     settings_get(state).await
 }
@@ -679,9 +707,163 @@ pub async fn outbox_enqueue(
     state: State<'_, AppState>,
     payload: SendEmailInput,
 ) -> AppResult<String> {
+    let mut all_rcpts = Vec::with_capacity(payload.to.len() + payload.cc.len());
+    all_rcpts.extend(payload.to.iter().cloned());
+    all_rcpts.extend(payload.cc.iter().cloned());
     let id = state.db.enqueue_outbox(&payload)?;
+    if let Err(err) = state.db.upsert_contacts(&all_rcpts) {
+        warn!("自动保存常用联系人失败: {err}");
+    }
     state.outbox_router.notify_new_outbox();
     Ok(id)
+}
+
+#[tauri::command]
+pub async fn contacts_list(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> AppResult<Vec<SavedContact>> {
+    state.db.list_contacts(limit.unwrap_or(200))
+}
+
+#[tauri::command]
+pub async fn contacts_delete(state: State<'_, AppState>, email: String) -> AppResult<()> {
+    state.db.delete_contact(&email)
+}
+
+#[tauri::command]
+pub async fn remote_sync_save(
+    state: State<'_, AppState>,
+    payload: SaveRemoteSyncInput,
+) -> AppResult<AppSettings> {
+    let clean_server = payload.server_url.trim().to_string();
+    let clean_dir = payload.remote_dir.trim().to_string();
+    let clean_user = payload.username.trim().to_string();
+    let clean_proxy = payload
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    if !clean_server.is_empty() {
+        let _ = normalize_remote_paths(&clean_server, &clean_dir)?;
+    } else if payload.enabled {
+        return Err(AppError::InvalidInput(
+            "启用远程同步前请填写远程服务器地址（WebDAV URL）".to_string(),
+        ));
+    }
+
+    let mut secret = state.vault.load_remote_sync_secret()?.unwrap_or_default();
+    if let Some(pwd) = payload.password.as_deref() {
+        let trimmed = pwd.trim();
+        if !trimmed.is_empty() {
+            secret.password = Some(trimmed.to_string());
+        }
+    }
+    if let Some(pass) = payload.passphrase.as_deref() {
+        let trimmed = pass.trim();
+        if !trimmed.is_empty() {
+            if trimmed.chars().count() < 6 {
+                return Err(AppError::InvalidInput(
+                    "端到端同步加密口令至少需要 6 个字符".to_string(),
+                ));
+            }
+            secret.passphrase = Some(trimmed.to_string());
+        }
+    }
+
+    if payload.enabled
+        && secret
+            .passphrase
+            .as_deref()
+            .map(|s| s.trim().chars().count() < 6)
+            .unwrap_or(true)
+    {
+        return Err(AppError::InvalidInput(
+            "启用远程同步前请设置至少 6 位的端到端加密口令".to_string(),
+        ));
+    }
+
+    state.vault.save_remote_sync_secret(&secret)?;
+
+    let mut settings = state.db.load_app_settings()?;
+    settings.remote_sync = RemoteSyncConfig {
+        enabled: payload.enabled,
+        server_url: clean_server,
+        remote_dir: clean_dir,
+        username: clean_user,
+        proxy_url: clean_proxy,
+        auto_pull_on_startup: payload.auto_pull_on_startup,
+        password_configured: false,
+        passphrase_configured: false,
+        last_sync_at: settings.remote_sync.last_sync_at,
+        last_sync_status: settings.remote_sync.last_sync_status,
+    };
+    state.db.save_app_settings(&settings)?;
+    settings_get(state).await
+}
+
+#[tauri::command]
+pub async fn remote_sync_clear(state: State<'_, AppState>) -> AppResult<AppSettings> {
+    state.vault.delete_remote_sync_secret()?;
+    let mut settings = state.db.load_app_settings()?;
+    settings.remote_sync = RemoteSyncConfig::default();
+    state.db.save_app_settings(&settings)?;
+    settings_get(state).await
+}
+
+#[tauri::command]
+pub async fn remote_sync_test(
+    state: State<'_, AppState>,
+    payload: SaveRemoteSyncInput,
+) -> AppResult<RemoteSyncTestResult> {
+    let mut secret = state.vault.load_remote_sync_secret()?.unwrap_or_default();
+    if let Some(pwd) = payload.password.as_deref() {
+        let trimmed = pwd.trim();
+        if !trimmed.is_empty() {
+            secret.password = Some(trimmed.to_string());
+        }
+    }
+    let cfg = RemoteSyncConfig {
+        enabled: payload.enabled,
+        server_url: payload.server_url.trim().to_string(),
+        remote_dir: payload.remote_dir.trim().to_string(),
+        username: payload.username.trim().to_string(),
+        proxy_url: payload
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        auto_pull_on_startup: payload.auto_pull_on_startup,
+        password_configured: false,
+        passphrase_configured: false,
+        last_sync_at: None,
+        last_sync_status: None,
+    };
+    test_remote_sync(&cfg, &secret).await
+}
+
+#[tauri::command]
+pub async fn remote_sync_push(state: State<'_, AppState>) -> AppResult<RemoteSyncActionResult> {
+    let settings = state.db.load_app_settings()?;
+    let secret = state.vault.load_remote_sync_secret()?.unwrap_or_default();
+    push_remote_sync(&state.db, &state.vault, &settings.remote_sync, &secret).await
+}
+
+#[tauri::command]
+pub async fn remote_sync_pull(state: State<'_, AppState>) -> AppResult<RemoteSyncActionResult> {
+    let settings = state.db.load_app_settings()?;
+    let secret = state.vault.load_remote_sync_secret()?.unwrap_or_default();
+    pull_remote_sync(
+        &state.db,
+        &state.vault,
+        &state.sync_manager,
+        &settings.remote_sync,
+        &secret,
+    )
+    .await
 }
 
 #[tauri::command]

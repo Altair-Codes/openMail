@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import { ComposeWindow } from '../components/compose/ComposeWindow';
@@ -737,7 +737,7 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       <SettingsModal open initialAccount={first} onClose={onCloseSingle} />,
     );
 
-    expect(screen.queryByRole('button', { name: '外观与沙盒' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '常规与外观' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Gmail OAuth2' })).not.toBeInTheDocument();
     expect(screen.queryByText(second.email)).not.toBeInTheDocument();
     expect(screen.getByDisplayValue(first.email)).toBeInTheDocument();
@@ -750,7 +750,8 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     const onCloseGlobal = vi.fn();
     render(<SettingsModal open initialAccount={null} onClose={onCloseGlobal} />);
 
-    expect(screen.getByRole('button', { name: '外观与沙盒' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '常规与外观' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '远程同步' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Gmail OAuth2' })).toBeInTheDocument();
     const accountsTab = screen.getByRole('button', {
       name: `账号管理 (${accounts.length})`,
@@ -1759,6 +1760,368 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     } finally {
       getSettingsSpy.mockRestore();
       listSpy.mockRestore();
+    }
+  });
+
+  it('auto-saves external recipients as frequent contacts, supports arrow-key navigation, chip deletion, and sender dropdown keys', async () => {
+    const accounts = [
+      {
+        id: 'acc-1',
+        displayName: '工作邮箱',
+        email: 'me-work@example.com',
+        provider: 'netease163' as const,
+        authType: 'app_password' as const,
+        imapHost: 'imap.163.com',
+        imapPort: 993,
+        smtpHost: 'smtp.163.com',
+        smtpPort: 465,
+        proxyUrl: null,
+        autoAppendSent: true,
+        signature: 'Work Sig',
+        colorHex: '#007aff',
+        syncStatus: 'online' as const,
+        lastSyncAt: 1700000000,
+        unreadCount: 0,
+        statusDetail: null,
+      },
+      {
+        id: 'acc-2',
+        displayName: 'Gmail 备份',
+        email: 'me-backup@gmail.com',
+        provider: 'gmail' as const,
+        authType: 'app_password' as const,
+        imapHost: 'imap.gmail.com',
+        imapPort: 993,
+        smtpHost: 'smtp.gmail.com',
+        smtpPort: 587,
+        proxyUrl: 'http://127.0.0.1:7897',
+        autoAppendSent: false,
+        signature: 'Backup Sig',
+        colorHex: '#e11d48',
+        syncStatus: 'online' as const,
+        lastSyncAt: 1700000000,
+        unreadCount: 0,
+        statusDetail: null,
+      },
+    ];
+
+    const getSettingsSpy = vi.spyOn(mailApi, 'getSettings').mockResolvedValue({
+      ...useMailStore.getState().settings,
+      demoMode: true,
+    });
+    const listSpy = vi.spyOn(mailApi, 'accountsList').mockResolvedValue(accounts);
+    const contactsSpy = vi.spyOn(mailApi, 'contactsList').mockResolvedValue([
+      {
+        email: 'partner@external.org',
+        displayName: 'Partner',
+        useCount: 2,
+        lastUsedAt: 1700000100,
+      },
+    ]);
+    const deleteContactSpy = vi.spyOn(mailApi, 'contactsDelete').mockResolvedValue();
+
+    try {
+      render(<ComposeWindow />);
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: '发件账号' })).toHaveAttribute(
+          'data-account-id',
+          'acc-1',
+        );
+      });
+
+      // Sender dropdown arrow-key navigation + Enter selection
+      const senderBtn = screen.getByRole('button', { name: '发件账号' });
+      fireEvent.keyDown(senderBtn, { key: 'ArrowDown' });
+      await waitFor(() => {
+        expect(screen.getByRole('listbox', { name: '选择发件账号列表' })).toBeInTheDocument();
+      });
+      const senderOpts = within(
+        screen.getByRole('listbox', { name: '选择发件账号列表' }),
+      ).getAllByRole('option');
+      expect(senderOpts[0]).toHaveAttribute('aria-selected', 'true');
+      fireEvent.keyDown(window, { key: 'ArrowDown' });
+      await waitFor(() => {
+        expect(senderOpts[1]).toHaveAttribute('aria-selected', 'true');
+      });
+      fireEvent.keyDown(window, { key: 'Enter' });
+      await waitFor(() => {
+        expect(senderBtn).toHaveAttribute('data-account-id', 'acc-2');
+      });
+
+      // Recipient input: ArrowDown on empty input shows own accounts & saved contacts
+      const toInput = screen.getByLabelText('收件人邮箱');
+      fireEvent.focus(toInput);
+      fireEvent.keyDown(toInput, { key: 'ArrowDown' });
+      const listbox = await screen.findByRole('listbox', { name: '收件人邮箱候选列表' });
+      const options = within(listbox).getAllByRole('option');
+      expect(options).toHaveLength(3);
+      expect(within(listbox).getAllByText('我的账号')).toHaveLength(2);
+      expect(within(listbox).getByText('常用联系人')).toBeInTheDocument();
+      expect(options[0]).toHaveAttribute('aria-selected', 'true');
+
+      // ArrowDown moves single highlight to second item, Enter picks it
+      fireEvent.keyDown(toInput, { key: 'ArrowDown' });
+      await waitFor(() => {
+        expect(options[1]).toHaveAttribute('aria-selected', 'true');
+        expect(options[0]).toHaveAttribute('aria-selected', 'false');
+      });
+      fireEvent.keyDown(toInput, { key: 'Enter' });
+      expect(screen.getAllByTestId('recipient-chip')).toHaveLength(1);
+      expect(
+        within(screen.getByTestId('recipient-chip')).getByText('me-backup@gmail.com'),
+      ).toBeInTheDocument();
+
+      // ArrowLeft focuses chip, Delete removes it
+      fireEvent.keyDown(toInput, { key: 'ArrowLeft' });
+      await waitFor(() => {
+        expect(screen.getByTestId('recipient-chip')).toHaveAttribute('data-focused', 'true');
+      });
+      fireEvent.keyDown(toInput, { key: 'Delete' });
+      expect(screen.queryAllByTestId('recipient-chip')).toHaveLength(0);
+
+      // Delete saved external contact directly from dropdown
+      fireEvent.keyDown(toInput, { key: 'ArrowDown' });
+      const deleteBtn = await screen.findByRole('button', {
+        name: '删除常用联系人 partner@external.org',
+      });
+      fireEvent.mouseDown(deleteBtn);
+      expect(deleteContactSpy).toHaveBeenCalledWith('partner@external.org', true);
+    } finally {
+      getSettingsSpy.mockRestore();
+      listSpy.mockRestore();
+      contactsSpy.mockRestore();
+      deleteContactSpy.mockRestore();
+    }
+  });
+
+  it('places Send button at bottom and confirms sending via modal with second Enter or click while Shift+Enter adds newline', async () => {
+    const getSettingsSpy = vi.spyOn(mailApi, 'getSettings').mockResolvedValue({
+      ...useMailStore.getState().settings,
+      demoMode: true,
+    });
+    const listSpy = vi.spyOn(mailApi, 'accountsList').mockResolvedValue([
+      {
+        id: 'acc-send',
+        displayName: '发件测试',
+        email: 'sender@163.com',
+        provider: 'netease163',
+        authType: 'app_password',
+        imapHost: 'imap.163.com',
+        imapPort: 993,
+        smtpHost: 'smtp.163.com',
+        smtpPort: 465,
+        proxyUrl: null,
+        autoAppendSent: true,
+        signature: 'Sig',
+        colorHex: '#007aff',
+        syncStatus: 'online',
+        lastSyncAt: 1700000000,
+        unreadCount: 0,
+        statusDetail: null,
+      },
+    ]);
+    const enqueueSpy = vi.spyOn(mailApi, 'outboxEnqueue').mockResolvedValue('outbox-1');
+    const closeSpy = vi.spyOn(window, 'close').mockImplementation(() => {});
+
+    try {
+      render(<ComposeWindow />);
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: '发件账号' })).toHaveAttribute(
+          'data-account-id',
+          'acc-send',
+        );
+      });
+
+      // Bottom send button lives inside footer, not top header
+      const footer = screen.getByTestId('compose-send-btn').closest('footer');
+      expect(footer).not.toBeNull();
+      const header = document.querySelector('header');
+      expect(header?.contains(screen.getByTestId('compose-send-btn'))).toBe(false);
+
+      // Add recipient & subject & body
+      const toInput = screen.getByLabelText('收件人邮箱');
+      fireEvent.change(toInput, { target: { value: 'friend@example.com' } });
+      fireEvent.keyDown(toInput, { key: 'Enter' });
+
+      const bodyInput = screen.getByPlaceholderText('在这里输入正文内容...');
+      // Shift+Enter does NOT open confirmation dialog
+      fireEvent.keyDown(bodyInput, { key: 'Enter', shiftKey: true });
+      expect(screen.queryByTestId('compose-send-confirm-modal')).not.toBeInTheDocument();
+
+      // Plain Enter opens confirmation modal
+      fireEvent.keyDown(bodyInput, { key: 'Enter' });
+      expect(await screen.findByTestId('compose-send-confirm-modal')).toBeInTheDocument();
+      expect(enqueueSpy).not.toHaveBeenCalled();
+
+      // Escape cancels confirmation modal without sending
+      fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => {
+        expect(screen.queryByTestId('compose-send-confirm-modal')).not.toBeInTheDocument();
+      });
+      expect(enqueueSpy).not.toHaveBeenCalled();
+
+      // Press Enter again -> modal opens -> second Enter sends immediately once
+      fireEvent.keyDown(bodyInput, { key: 'Enter' });
+      await screen.findByTestId('compose-send-confirm-modal');
+      fireEvent.keyDown(window, { key: 'Enter' });
+      await waitFor(() => {
+        expect(enqueueSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(enqueueSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          accountId: 'acc-send',
+          to: ['friend@example.com'],
+        }),
+        true,
+      );
+    } finally {
+      getSettingsSpy.mockRestore();
+      listSpy.mockRestore();
+      enqueueSpy.mockRestore();
+      closeSpy.mockRestore();
+    }
+  });
+
+  it('moves Settings gear from TitleBar to bottom-left AccountSidebar and removes Demo UI controls', async () => {
+    await useMailStore.getState().init();
+    const onOpenSettings = vi.fn();
+
+    const { unmount } = render(
+      <div>
+        <TitleBar onOpenSettings={onOpenSettings} onOpenAddAccount={() => {}} />
+        <AccountSidebar
+          width={240}
+          onOpenAddAccount={() => {}}
+          onOpenSettings={onOpenSettings}
+          onSelectAccountSettings={() => {}}
+        />
+      </div>,
+    );
+
+    const header = document.querySelector('header');
+    expect(header?.querySelector('button[aria-label="系统设置"]')).toBeNull();
+    expect(screen.queryByText(/Demo 模式/)).not.toBeInTheDocument();
+
+    const sidebarGear = screen.getByRole('button', { name: '系统设置' });
+    fireEvent.click(sidebarGear);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // SettingsModal has no built-in 6-account demo card
+    render(<SettingsModal open initialAccount={null} onClose={() => {}} />);
+    expect(screen.queryByText(/内置 6 账号 Demo 演示沙盒/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '常规与外观' })).toBeInTheDocument();
+  });
+
+  it('configures remote WebDAV directory sync (test, save, push, pull, clear) in SettingsModal', async () => {
+    const testSpy = vi.spyOn(mailApi, 'remoteSyncTest').mockResolvedValue({
+      ok: true,
+      latencyMs: 36,
+      remoteFileUrl: 'https://dav.example.com/dav/openmail-sync/openmail-sync-v1.enc',
+      remoteSnapshotExists: true,
+      message: '连接成功 (36ms) · 检测到已有加密同步文件',
+    });
+    const saveSpy = vi.spyOn(mailApi, 'remoteSyncSave').mockImplementation(async (payload) => ({
+      ...useMailStore.getState().settings,
+      remoteSync: {
+        enabled: payload.enabled,
+        serverUrl: payload.serverUrl,
+        remoteDir: payload.remoteDir,
+        username: payload.username,
+        proxyUrl: payload.proxyUrl,
+        autoPullOnStartup: payload.autoPullOnStartup,
+        passwordConfigured: true,
+        passphraseConfigured: true,
+        lastSyncAt: null,
+        lastSyncStatus: null,
+      },
+    }));
+    const pushSpy = vi.spyOn(mailApi, 'remoteSyncPush').mockResolvedValue({
+      ok: true,
+      direction: 'push',
+      syncedAt: 1750000000,
+      accountsCount: 3,
+      aiProvidersCount: 1,
+      contactsCount: 5,
+      digestsCount: 2,
+      message: '已上传加密同步快照：3 个账号',
+    });
+    const pullSpy = vi.spyOn(mailApi, 'remoteSyncPull').mockResolvedValue({
+      ok: true,
+      direction: 'pull',
+      syncedAt: 1750000010,
+      accountsCount: 3,
+      aiProvidersCount: 1,
+      contactsCount: 5,
+      digestsCount: 2,
+      message: '已从远程同步恢复：3 个账号',
+    });
+    const clearSpy = vi.spyOn(mailApi, 'remoteSyncClear').mockResolvedValue({
+      ...useMailStore.getState().settings,
+      remoteSync: {
+        enabled: false,
+        serverUrl: '',
+        remoteDir: '/openmail-sync',
+        username: '',
+        proxyUrl: null,
+        autoPullOnStartup: false,
+        passwordConfigured: false,
+        passphraseConfigured: false,
+        lastSyncAt: null,
+        lastSyncStatus: null,
+      },
+    });
+
+    try {
+      render(<SettingsModal open initialAccount={null} initialTab="sync" onClose={() => {}} />);
+      expect(screen.getByText('当前模式：仅本地加密存储（默认）')).toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText('远程服务器地址'), {
+        target: { value: 'https://dav.example.com/dav/' },
+      });
+      fireEvent.change(screen.getByLabelText('远程同步目录'), {
+        target: { value: '/openmail-sync' },
+      });
+      fireEvent.change(screen.getByLabelText('远程服务器用户名'), {
+        target: { value: 'syncuser' },
+      });
+      fireEvent.change(screen.getByLabelText('远程服务器密码'), {
+        target: { value: 'dav-secret' },
+      });
+      fireEvent.change(screen.getByLabelText('端到端同步加密口令'), {
+        target: { value: 'my-strong-passphrase' },
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+      await waitFor(() => {
+        expect(testSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByText(/检测到已有加密同步文件/)).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '上传加密同步' }));
+      await waitFor(() => {
+        expect(saveSpy).toHaveBeenCalledTimes(1);
+        expect(pushSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByText(/已上传加密同步快照：3 个账号/)).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '从远程拉取同步' }));
+      await waitFor(() => {
+        expect(pullSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByText(/已从远程同步恢复：3 个账号/)).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '清除远程配置' }));
+      await waitFor(() => {
+        expect(clearSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByText('当前模式：仅本地加密存储（默认）')).toBeInTheDocument();
+      });
+    } finally {
+      testSpy.mockRestore();
+      saveSpy.mockRestore();
+      pushSpy.mockRestore();
+      pullSpy.mockRestore();
+      clearSpy.mockRestore();
     }
   });
 });

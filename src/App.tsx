@@ -25,7 +25,6 @@ export default function App() {
     setActiveView,
     setPaneWidths,
     syncNow,
-    setDemoMode,
   } = useMailStore();
 
   const [dragSidebarWidth, setDragSidebarWidth] = useState<number | null>(null);
@@ -33,7 +32,7 @@ export default function App() {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [aiDigestOpen, setAiDigestOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'accounts' | 'ai' | 'oauth'>('general');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'accounts' | 'sync' | 'ai' | 'oauth'>('general');
   const [settingsTargetAcc, setSettingsTargetAcc] = useState<AccountSummary | null>(null);
   const [settingsAutoTest, setSettingsAutoTest] = useState(false);
 
@@ -165,6 +164,12 @@ export default function App() {
       <AccountSidebar
         width={effectiveSidebarWidth}
         onOpenAddAccount={() => setWizardOpen(true)}
+        onOpenSettings={() => {
+          setSettingsTargetAcc(null);
+          setSettingsInitialTab('general');
+          setSettingsAutoTest(false);
+          setSettingsOpen(true);
+        }}
         onSelectAccountSettings={openAccountSettings}
       />
 
@@ -201,7 +206,12 @@ export default function App() {
         {!hasAccounts ? (
           <MessageReaderPane
             onOpenAddAccount={() => setWizardOpen(true)}
-            onEnableDemo={() => void setDemoMode(true)}
+            onOpenSyncSettings={() => {
+              setSettingsTargetAcc(null);
+              setSettingsInitialTab('sync');
+              setSettingsAutoTest(false);
+              setSettingsOpen(true);
+            }}
             onOpenAiSettings={() => {
               setSettingsTargetAcc(null);
               setSettingsInitialTab('ai');
@@ -249,7 +259,12 @@ export default function App() {
 
             <MessageReaderPane
               onOpenAddAccount={() => setWizardOpen(true)}
-              onEnableDemo={() => void setDemoMode(true)}
+              onOpenSyncSettings={() => {
+                setSettingsTargetAcc(null);
+                setSettingsInitialTab('sync');
+                setSettingsAutoTest(false);
+                setSettingsOpen(true);
+              }}
               onOpenAiSettings={() => {
                 setSettingsTargetAcc(null);
                 setSettingsInitialTab('ai');

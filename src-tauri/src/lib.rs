@@ -7,6 +7,7 @@ pub mod mail;
 pub mod models;
 pub mod platform;
 pub mod privacy;
+pub mod remote_sync;
 pub mod security;
 
 #[cfg(test)]
@@ -167,6 +168,13 @@ pub fn run() {
             commands::attachment_download,
             commands::outbox_enqueue,
             commands::outbox_list,
+            commands::contacts_list,
+            commands::contacts_delete,
+            commands::remote_sync_save,
+            commands::remote_sync_clear,
+            commands::remote_sync_test,
+            commands::remote_sync_push,
+            commands::remote_sync_pull,
             commands::window_open_compose,
             commands::window_set_theme,
             commands::app_prepare_relaunch,

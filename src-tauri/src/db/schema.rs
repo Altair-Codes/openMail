@@ -148,6 +148,16 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
 
         CREATE INDEX IF NOT EXISTS idx_ai_digests_created
           ON ai_digests(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS contacts (
+          email TEXT PRIMARY KEY,
+          display_name TEXT NOT NULL DEFAULT '',
+          use_count INTEGER NOT NULL DEFAULT 1,
+          last_used_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_contacts_recent
+          ON contacts(last_used_at DESC, use_count DESC);
         ",
     )?;
 

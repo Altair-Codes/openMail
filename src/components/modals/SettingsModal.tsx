@@ -5,8 +5,10 @@ import {
   ArrowDownToLine,
   CheckCircle2,
   ChevronDown,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
   Copy,
-  Database,
   ExternalLink,
   Eye,
   EyeOff,
@@ -33,11 +35,12 @@ import type {
   AiTestResult,
   HealthReport,
   MailProvider,
+  RemoteSyncTestResult,
 } from '../../types/mail';
 import { openExternalUrl, parseAccountDiagnosis } from '../../utils/accountDiagnostics';
 import { AccountColorPicker } from '../common/AccountColorPicker';
 
-type SettingsTab = 'general' | 'accounts' | 'ai' | 'oauth';
+type SettingsTab = 'general' | 'accounts' | 'sync' | 'ai' | 'oauth';
 
 interface SettingsModalProps {
   open: boolean;
@@ -67,7 +70,6 @@ export function SettingsModal({
     accounts,
     updateSettings,
     setThemeWithTransition,
-    setDemoMode,
     refreshData,
     showToast,
     setUpdateProxyUrl,
@@ -108,6 +110,23 @@ export function SettingsModal({
 
   const [gmailClientId, setGmailClientId] = useState('');
   const [gmailClientSecret, setGmailClientSecret] = useState('');
+
+  // Remote WebDAV encrypted sync states
+  const [syncEnabled, setSyncEnabled] = useState(false);
+  const [syncServerUrl, setSyncServerUrl] = useState('');
+  const [syncRemoteDir, setSyncRemoteDir] = useState('/openmail-sync');
+  const [syncUsername, setSyncUsername] = useState('');
+  const [syncPassword, setSyncPassword] = useState('');
+  const [showSyncPassword, setShowSyncPassword] = useState(false);
+  const [syncPassphrase, setSyncPassphrase] = useState('');
+  const [showSyncPassphrase, setShowSyncPassphrase] = useState(false);
+  const [syncProxyUrl, setSyncProxyUrl] = useState('');
+  const [syncAutoPull, setSyncAutoPull] = useState(false);
+  const [syncBusy, setSyncBusy] = useState<'test' | 'save' | 'push' | 'pull' | 'clear' | null>(null);
+  const [syncTestResult, setSyncTestResult] = useState<RemoteSyncTestResult | null>(null);
+  const [syncFeedback, setSyncFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [syncGuideOpen, setSyncGuideOpen] = useState(false);
+  const loadedSyncKeyRef = useRef<boolean>(false);
   const [detectedSystemProxy, setDetectedSystemProxy] = useState<string | null>(null);
 
   // AI provider management states
@@ -230,11 +249,30 @@ export function SettingsModal({
       loadedFormKeyRef.current = null;
       autoTestedKeyRef.current = null;
       loadedAiKeyRef.current = null;
+      loadedSyncKeyRef.current = false;
       setAiTestResult(null);
       setAiErrorMsg(null);
+      setSyncTestResult(null);
+      setSyncFeedback(null);
       resetRevealState();
       resetPinMgrState();
       return;
+    }
+    if (!loadedSyncKeyRef.current) {
+      loadedSyncKeyRef.current = true;
+      const rs = settings.remoteSync;
+      setSyncEnabled(Boolean(rs?.enabled));
+      setSyncServerUrl(rs?.serverUrl ?? '');
+      setSyncRemoteDir(rs?.remoteDir || '/openmail-sync');
+      setSyncUsername(rs?.username ?? '');
+      setSyncPassword('');
+      setShowSyncPassword(false);
+      setSyncPassphrase('');
+      setShowSyncPassphrase(false);
+      setSyncProxyUrl(rs?.proxyUrl ?? '');
+      setSyncAutoPull(Boolean(rs?.autoPullOnStartup));
+      setSyncTestResult(null);
+      setSyncFeedback(null);
     }
     if (initialAccount) {
       setTab('accounts');
@@ -242,7 +280,7 @@ export function SettingsModal({
     } else {
       setTab(initialTab ?? 'general');
     }
-  }, [open, initialAccount, initialTab, resetRevealState, resetPinMgrState]);
+  }, [open, initialAccount, initialTab, resetRevealState, resetPinMgrState, settings.remoteSync]);
 
   useEffect(() => {
     if (!open) return;
@@ -309,6 +347,141 @@ export function SettingsModal({
     autoTestedKeyRef.current = key;
     void runHealthTestForId(activeAccount.id);
   }, [open, autoRunTest, tab, activeAccount, runHealthTestForId]);
+
+  const buildRemoteSyncPayload = () => ({
+    enabled: syncEnabled,
+    serverUrl: syncServerUrl.trim(),
+    remoteDir: syncRemoteDir.trim() || '/openmail-sync',
+    username: syncUsername.trim(),
+    password: syncPassword.trim() || null,
+    passphrase: syncPassphrase.trim() || null,
+    proxyUrl: syncProxyUrl.trim() || null,
+    autoPullOnStartup: syncAutoPull,
+  });
+
+  const handleRemoteSyncTest = async () => {
+    setSyncBusy('test');
+    setSyncFeedback(null);
+    setSyncTestResult(null);
+    try {
+      const res = await mailApi.remoteSyncTest(buildRemoteSyncPayload());
+      setSyncTestResult(res);
+      setSyncFeedback({ kind: 'ok', text: res.message });
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSyncBusy(null);
+    }
+  };
+
+  const handleRemoteSyncSave = async () => {
+    setSyncBusy('save');
+    setSyncFeedback(null);
+    try {
+      const updated = await mailApi.remoteSyncSave(buildRemoteSyncPayload());
+      useMailStore.setState({ settings: updated });
+      setSyncPassword('');
+      setSyncPassphrase('');
+      const msg = updated.remoteSync.enabled
+        ? '远程同步配置已保存，凭据与加密口令已存入系统钥匙串'
+        : '已保存远程同步参数（当前仍保持本地加密模式）';
+      setSyncFeedback({ kind: 'ok', text: msg });
+      showToast(msg);
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSyncBusy(null);
+    }
+  };
+
+  const handleRemoteSyncPush = async () => {
+    setSyncBusy('push');
+    setSyncFeedback(null);
+    try {
+      const saved = await mailApi.remoteSyncSave({
+        ...buildRemoteSyncPayload(),
+        enabled: true,
+      });
+      useMailStore.setState({ settings: saved });
+      setSyncEnabled(true);
+      setSyncPassword('');
+      setSyncPassphrase('');
+      const res = await mailApi.remoteSyncPush();
+      const fresh = await mailApi.getSettings();
+      useMailStore.setState({ settings: fresh });
+      setSyncFeedback({ kind: 'ok', text: res.message });
+      showToast(res.message, 5000);
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSyncBusy(null);
+    }
+  };
+
+  const handleRemoteSyncPull = async () => {
+    setSyncBusy('pull');
+    setSyncFeedback(null);
+    try {
+      const saved = await mailApi.remoteSyncSave({
+        ...buildRemoteSyncPayload(),
+        enabled: true,
+      });
+      useMailStore.setState({ settings: saved });
+      setSyncEnabled(true);
+      setSyncPassword('');
+      setSyncPassphrase('');
+      const res = await mailApi.remoteSyncPull();
+      const fresh = await mailApi.getSettings();
+      useMailStore.setState({ settings: fresh });
+      await refreshData();
+      setSyncFeedback({ kind: 'ok', text: res.message });
+      showToast(res.message, 5000);
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSyncBusy(null);
+    }
+  };
+
+  const handleRemoteSyncClear = async () => {
+    setSyncBusy('clear');
+    setSyncFeedback(null);
+    setSyncTestResult(null);
+    try {
+      const updated = await mailApi.remoteSyncClear();
+      useMailStore.setState({ settings: updated });
+      setSyncEnabled(false);
+      setSyncServerUrl('');
+      setSyncRemoteDir('/openmail-sync');
+      setSyncUsername('');
+      setSyncPassword('');
+      setSyncPassphrase('');
+      setSyncProxyUrl('');
+      setSyncAutoPull(false);
+      const msg = '已清除远程同步配置，全部数据仅加密保存在本地';
+      setSyncFeedback({ kind: 'ok', text: msg });
+      showToast(msg);
+    } catch (err) {
+      setSyncFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSyncBusy(null);
+    }
+  };
 
   if (!open) return null;
 
@@ -1349,8 +1522,9 @@ export function SettingsModal({
             <h3 className="text-sm font-semibold shrink-0">系统设置与账户维护</h3>
             <div className="flex items-center gap-1 bg-black/5 dark:bg-white/8 p-0.5 rounded-lg">
               {[
-                { id: 'general', label: '外观与沙盒' },
+                { id: 'general', label: '常规与外观' },
                 { id: 'accounts', label: `账号管理 (${accounts.length})` },
+                { id: 'sync', label: '远程同步' },
                 { id: 'ai', label: 'AI 助手' },
                 { id: 'oauth', label: 'Gmail OAuth2' },
               ].map((t) => (
@@ -1479,23 +1653,6 @@ export function SettingsModal({
                   }
                 />
               </label>
-
-              <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/8 flex items-center justify-between gap-4">
-                <div className="space-y-0.5">
-                  <div className="font-medium flex items-center gap-1.5">
-                    <Database className="w-4 h-4 text-amber-600" />
-                    <span>内置 6 账号 Demo 演示沙盒</span>
-                  </div>
-                  <p className="text-zinc-500 dark:text-zinc-400">
-                    开启时展示 6 个覆盖 iCloud / 163 / QQ / Gmail 的模拟账号；关闭后切换为本地 SQLCipher 加密数据库与真实 Keyring 凭据。
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.demoMode}
-                  onChange={(e) => void setDemoMode(e.target.checked)}
-                />
-              </div>
 
               {/* Security lock (PIN / password) for revealing stored app passwords */}
               <div className="p-3.5 rounded-xl border border-black/8 dark:border-white/10 bg-zinc-50/70 dark:bg-zinc-800/40 space-y-2.5">
@@ -1836,6 +1993,356 @@ export function SettingsModal({
               </div>
             </div>
           ))}
+
+        {tab === 'sync' && (
+          <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-5">
+            <div className="max-w-2xl mx-auto space-y-4">
+              {/* Storage mode banner */}
+              <div
+                className={`p-3.5 rounded-xl border flex items-start justify-between gap-3 ${
+                  settings.remoteSync?.enabled
+                    ? 'border-[#007aff]/30 bg-[#007aff]/8'
+                    : 'border-black/8 dark:border-white/10 bg-zinc-50/80 dark:bg-zinc-800/40'
+                }`}
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="font-medium flex items-center gap-1.5">
+                    <Cloud
+                      className={`w-4 h-4 shrink-0 ${
+                        settings.remoteSync?.enabled ? 'text-[#007aff]' : 'text-zinc-500'
+                      }`}
+                    />
+                    <span>
+                      {settings.remoteSync?.enabled
+                        ? '当前模式：远程目录端到端加密同步已启用'
+                        : '当前模式：仅本地加密存储（默认）'}
+                    </span>
+                  </div>
+                  <p className="text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                    {settings.remoteSync?.enabled
+                      ? `远程快照：${settings.remoteSync.serverUrl.replace(/\/+$/, '')}/${settings.remoteSync.remoteDir.replace(/^\/+|\/+$/g, '')}/openmail-sync-v1.enc`
+                      : '未配置远程服务器时，所有账号凭据、AI API Key、常用联系人与摘要历史均默认加密保存在本地 SQLCipher 数据库与系统钥匙串中。'}
+                  </p>
+                  {settings.remoteSync?.lastSyncAt && (
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      最近同步：{new Date(settings.remoteSync.lastSyncAt * 1000).toLocaleString()}
+                      {settings.remoteSync.lastSyncStatus
+                        ? ` · ${settings.remoteSync.lastSyncStatus}`
+                        : ''}
+                    </p>
+                  )}
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium shrink-0 ${
+                    settings.remoteSync?.enabled
+                      ? 'bg-[#007aff]/15 text-[#007aff] dark:text-sky-300'
+                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {settings.remoteSync?.enabled ? '多设备同步' : '本地加密'}
+                </span>
+              </div>
+
+              {/* Toggles */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="flex items-center justify-between gap-3 p-3 rounded-xl border border-black/8 dark:border-white/10 cursor-pointer">
+                  <div>
+                    <div className="font-medium">启用远程目录同步</div>
+                    <div className="text-[11px] text-zinc-500 mt-0.5">
+                      将加密快照同步至指定 WebDAV 服务器目录
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="启用远程目录同步"
+                    checked={syncEnabled}
+                    onChange={(e) => setSyncEnabled(e.target.checked)}
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-3 p-3 rounded-xl border border-black/8 dark:border-white/10 cursor-pointer">
+                  <div>
+                    <div className="font-medium">启动时自动拉取同步</div>
+                    <div className="text-[11px] text-zinc-500 mt-0.5">
+                      打开客户端时静默合并远程最新配置
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="启动时自动拉取同步"
+                    checked={syncAutoPull}
+                    onChange={(e) => setSyncAutoPull(e.target.checked)}
+                  />
+                </label>
+              </div>
+
+              {/* Server & directory fields */}
+              <div className="space-y-3 p-4 rounded-xl border border-black/8 dark:border-white/10 bg-white dark:bg-zinc-900/60">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-zinc-500 mb-1">
+                      远程服务器地址（WebDAV HTTP / HTTPS）
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="远程服务器地址"
+                      value={syncServerUrl}
+                      onChange={(e) => setSyncServerUrl(e.target.value)}
+                      placeholder="https://dav.jianguoyun.com/dav/ 或 http://你的服务器IP:8080/"
+                      className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-zinc-500 mb-1">远程同步目录</label>
+                    <input
+                      type="text"
+                      aria-label="远程同步目录"
+                      value={syncRemoteDir}
+                      onChange={(e) => setSyncRemoteDir(e.target.value)}
+                      placeholder="/openmail-sync"
+                      className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-zinc-500 mb-1">服务器用户名（可选）</label>
+                    <input
+                      type="text"
+                      aria-label="远程服务器用户名"
+                      value={syncUsername}
+                      onChange={(e) => setSyncUsername(e.target.value)}
+                      placeholder="openmail 或坚果云邮箱"
+                      className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="flex items-center justify-between text-zinc-500 mb-1">
+                      <span>服务器密码 / 应用密码</span>
+                      {settings.remoteSync?.passwordConfigured && (
+                        <span className="text-[10.5px] text-emerald-600 dark:text-emerald-400">
+                          已存钥匙串
+                        </span>
+                      )}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showSyncPassword ? 'text' : 'password'}
+                        aria-label="远程服务器密码"
+                        value={syncPassword}
+                        onChange={(e) => setSyncPassword(e.target.value)}
+                        placeholder={
+                          settings.remoteSync?.passwordConfigured
+                            ? '已加密存入钥匙串，留空保持不变'
+                            : '输入 WebDAV 密码或应用密码'
+                        }
+                        className="w-full h-9 pl-3 pr-9 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                      />
+                      <button
+                        type="button"
+                        aria-label="切换显示服务器密码"
+                        onClick={() => setShowSyncPassword((v) => !v)}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                      >
+                        {showSyncPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="flex items-center justify-between text-zinc-500 mb-1">
+                    <span>端到端同步加密口令（至少 6 位，所有设备填写相同口令）</span>
+                    {settings.remoteSync?.passphraseConfigured && (
+                      <span className="text-[10.5px] text-emerald-600 dark:text-emerald-400">
+                        已存钥匙串
+                      </span>
+                    )}
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showSyncPassphrase ? 'text' : 'password'}
+                      aria-label="端到端同步加密口令"
+                      value={syncPassphrase}
+                      onChange={(e) => setSyncPassphrase(e.target.value)}
+                      placeholder={
+                        settings.remoteSync?.passphraseConfigured
+                          ? '已加密存入钥匙串，留空保持不变'
+                          : '本地 PBKDF2 + ChaCha20-Poly1305 加密后上传，服务器无法读取明文'
+                      }
+                      className="w-full h-9 pl-3 pr-9 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                    />
+                    <button
+                      type="button"
+                      aria-label="切换显示加密口令"
+                      onClick={() => setShowSyncPassphrase((v) => !v)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                    >
+                      {showSyncPassphrase ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="flex items-center justify-between text-zinc-500 mb-1">
+                    <span>同步代理（可选，留空直连）</span>
+                    {detectedSystemProxy && (
+                      <button
+                        type="button"
+                        onClick={() => setSyncProxyUrl(detectedSystemProxy)}
+                        className="text-[11px] text-[#007aff] hover:underline cursor-pointer"
+                      >
+                        填入系统代理 ({detectedSystemProxy})
+                      </button>
+                    )}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="远程同步代理地址"
+                    value={syncProxyUrl}
+                    onChange={(e) => setSyncProxyUrl(e.target.value)}
+                    placeholder="如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7897"
+                    className="w-full h-9 px-3 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-zinc-800"
+                  />
+                </div>
+              </div>
+
+              {/* Feedback banner */}
+              {syncFeedback && (
+                <div
+                  className={`p-3 rounded-xl border text-xs flex items-start gap-2 ${
+                    syncFeedback.kind === 'ok'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {syncFeedback.kind === 'ok' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="break-words">{syncFeedback.text}</div>
+                    {syncTestResult && (
+                      <div className="text-[11px] opacity-80 font-mono break-all">
+                        目标文件：{syncTestResult.remoteFileUrl}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Actions */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncBusy !== null}
+                    onClick={() => void handleRemoteSyncTest()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/8 disabled:opacity-50 font-medium cursor-pointer"
+                  >
+                    {syncBusy === 'test' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Activity className="w-3.5 h-3.5" />
+                    )}
+                    <span>测试连接</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncBusy !== null}
+                    onClick={() => void handleRemoteSyncSave()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/8 disabled:opacity-50 font-medium cursor-pointer"
+                  >
+                    {syncBusy === 'save' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>保存配置</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncBusy !== null}
+                    onClick={() => void handleRemoteSyncClear()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>清除远程配置</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncBusy !== null}
+                    onClick={() => void handleRemoteSyncPush()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#007aff] hover:bg-[#0066d6] disabled:opacity-50 text-white font-medium cursor-pointer"
+                  >
+                    {syncBusy === 'push' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <CloudUpload className="w-3.5 h-3.5" />
+                    )}
+                    <span>上传加密同步</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncBusy !== null}
+                    onClick={() => void handleRemoteSyncPull()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-medium cursor-pointer"
+                  >
+                    {syncBusy === 'pull' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <CloudDownload className="w-3.5 h-3.5" />
+                    )}
+                    <span>从远程拉取同步</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Collapsible setup guide */}
+              <div className="rounded-xl border border-black/8 dark:border-white/10 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setSyncGuideOpen((v) => !v)}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between text-left bg-zinc-50/70 dark:bg-zinc-800/40 hover:bg-zinc-100/70 dark:hover:bg-zinc-800/70 cursor-pointer"
+                >
+                  <span className="font-medium text-zinc-700 dark:text-zinc-200">
+                    兼容服务与自建 VPS 快速部署指引
+                  </span>
+                  <ChevronDown
+                    className={`w-4 h-4 text-zinc-400 transition-transform ${
+                      syncGuideOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {syncGuideOpen && (
+                  <div className="p-3.5 space-y-2 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed bg-white dark:bg-zinc-900/40">
+                    <p>
+                      · 支持 <strong>坚果云</strong>、<strong>Nextcloud</strong>、<strong>Alist / OpenList</strong>、<strong>群晖 / 飞牛 / 威联通 NAS</strong> 及任意标准 WebDAV 服务。
+                    </p>
+                    <p>
+                      · 在自己的 Linux VPS（如 RackNerd）上可一行命令快速开启 WebDAV 目录服务：
+                    </p>
+                    <pre className="p-2 rounded-lg bg-zinc-900 text-zinc-100 font-mono text-[10.5px] overflow-x-auto select-text">
+                      rclone serve webdav /data/openmail-sync --addr :8080 --user openmail --pass 你的密码
+                    </pre>
+                    <p>
+                      · 同步内容涵盖：已绑定邮箱账号与加密授权凭据、AI 厂商与 API Key、常用联系人、AI 摘要历史及外观偏好（本机窗口尺寸与安全锁 PIN 保持独立）。
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {tab === 'ai' && (
           <div className="flex-1 min-h-0 flex overflow-hidden">

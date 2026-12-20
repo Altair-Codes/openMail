@@ -234,6 +234,18 @@ pub fn build_mime_message(
     Ok((message, formatted, Some(msg_id)))
 }
 
+const SMTP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+
+fn format_gmail_smtp_blocked_error(account: &AccountSummary, detail: &str) -> AppError {
+    if account.smtp_host.eq_ignore_ascii_case("smtp.gmail.com") {
+        AppError::Network(format!(
+            "Gmail SMTP 发信连接失败（587 STARTTLS 与 465 SSL 均超时或被中断）。当前代理节点大概率拦截了出站 SMTP 端口（很多代理服务默认禁发信端口防垃圾邮件，而 IMAP 993 正常因此可收信但无法发信）。建议在代理客户端切换允许 SMTP 的节点后重试。（原始详情：{detail}）"
+        ))
+    } else {
+        AppError::Network(detail.to_string())
+    }
+}
+
 async fn connect_and_auth_smtp(
     account: &AccountSummary,
     vault: &Arc<dyn VaultStore>,
@@ -253,19 +265,39 @@ async fn connect_and_auth_smtp(
             account.proxy_url.as_deref(),
         )
         .await?;
-        AsyncSmtpConnection::connect_with_transport(Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)), &hello)
-            .await
-            .map_err(|e| AppError::MailProtocol(format!("连接本地测试 SMTP 失败: {e}")))?
-    } else if account.smtp_port == 465 {
-        let tls_stream = connect_tls_with_proxy(
-            &account.smtp_host,
-            account.smtp_port,
-            account.proxy_url.as_deref(),
+        tokio::time::timeout(
+            SMTP_HANDSHAKE_TIMEOUT,
+            AsyncSmtpConnection::connect_with_transport(
+                Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)),
+                &hello,
+            ),
         )
-        .await?;
-        AsyncSmtpConnection::connect_with_transport(Box::new(tls_stream), &hello)
+        .await
+        .map_err(|_| AppError::Network("连接本地测试 SMTP 超时".to_string()))?
+        .map_err(|e| AppError::MailProtocol(format!("连接本地测试 SMTP 失败: {e}")))?
+    } else if account.smtp_port == 465 {
+        let ssl_attempt: AppResult<AsyncSmtpConnection> = async {
+            let tls_stream = connect_tls_with_proxy(
+                &account.smtp_host,
+                account.smtp_port,
+                account.proxy_url.as_deref(),
+            )
+            .await?;
+            tokio::time::timeout(
+                SMTP_HANDSHAKE_TIMEOUT,
+                AsyncSmtpConnection::connect_with_transport(Box::new(tls_stream), &hello),
+            )
             .await
-            .map_err(|e| AppError::MailProtocol(format!("SMTP SSL 握手失败: {e}")))?
+            .map_err(|_| AppError::Network("SMTP SSL (465) 握手读取超时".to_string()))?
+            .map_err(|e| AppError::MailProtocol(format!("SMTP SSL 握手失败: {e}")))
+        }
+        .await;
+        match ssl_attempt {
+            Ok(c) => c,
+            Err(err) => {
+                return Err(format_gmail_smtp_blocked_error(account, &err.to_string()));
+            }
+        }
     } else {
         let starttls_attempt: AppResult<AsyncSmtpConnection> = async {
             let tcp = connect_tcp_with_proxy(
@@ -274,16 +306,21 @@ async fn connect_and_auth_smtp(
                 account.proxy_url.as_deref(),
             )
             .await?;
-            let mut c = AsyncSmtpConnection::connect_with_transport(
-                Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)),
-                &hello,
+            let mut c = tokio::time::timeout(
+                SMTP_HANDSHAKE_TIMEOUT,
+                AsyncSmtpConnection::connect_with_transport(
+                    Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)),
+                    &hello,
+                ),
             )
             .await
+            .map_err(|_| AppError::Network("SMTP EHLO 握手读取超时".to_string()))?
             .map_err(|e| AppError::MailProtocol(format!("SMTP EHLO 失败: {e}")))?;
             let tls_params = TlsParameters::new_rustls(account.smtp_host.clone())
                 .map_err(|e| AppError::Network(format!("构建 STARTTLS 参数失败: {e}")))?;
-            c.starttls(tls_params, &hello)
+            tokio::time::timeout(SMTP_HANDSHAKE_TIMEOUT, c.starttls(tls_params, &hello))
                 .await
+                .map_err(|_| AppError::Network("SMTP STARTTLS 升级超时".to_string()))?
                 .map_err(|e| AppError::MailProtocol(format!("SMTP STARTTLS 升级失败: {e}")))?;
             Ok(c)
         }
@@ -293,16 +330,32 @@ async fn connect_and_auth_smtp(
             Ok(c) => c,
             Err(first_err) if account.smtp_host.eq_ignore_ascii_case("smtp.gmail.com") => {
                 // Fallback to Gmail implicit SSL/TLS port 465 if STARTTLS on 587 fails over a proxy
-                let tls_stream = connect_tls_with_proxy(
-                    &account.smtp_host,
-                    465,
-                    account.proxy_url.as_deref(),
-                )
-                .await
-                .map_err(|_| first_err)?;
-                AsyncSmtpConnection::connect_with_transport(Box::new(tls_stream), &hello)
+                let fallback_465: AppResult<AsyncSmtpConnection> = async {
+                    let tls_stream = connect_tls_with_proxy(
+                        &account.smtp_host,
+                        465,
+                        account.proxy_url.as_deref(),
+                    )
+                    .await?;
+                    tokio::time::timeout(
+                        SMTP_HANDSHAKE_TIMEOUT,
+                        AsyncSmtpConnection::connect_with_transport(Box::new(tls_stream), &hello),
+                    )
                     .await
-                    .map_err(|e| AppError::MailProtocol(format!("SMTP SSL (465) 握手失败: {e}")))?
+                    .map_err(|_| AppError::Network("SMTP SSL (465) 握手读取超时".to_string()))?
+                    .map_err(|e| AppError::MailProtocol(format!("SMTP SSL (465) 握手失败: {e}")))
+                }
+                .await;
+
+                match fallback_465 {
+                    Ok(c) => c,
+                    Err(second_err) => {
+                        return Err(format_gmail_smtp_blocked_error(
+                            account,
+                            &format!("587: {first_err}; 465: {second_err}"),
+                        ));
+                    }
+                }
             }
             Err(err) => return Err(err),
         }

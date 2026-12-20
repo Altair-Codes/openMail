@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
+  Cloud,
   Download,
   Eye,
   Flag,
@@ -18,7 +19,6 @@ import {
   Reply,
   ReplyAll,
   ShieldCheck,
-  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -30,7 +30,7 @@ import { prepareMailHtmlForIframe } from '../../utils/sanitizeMailHtml';
 
 interface MessageReaderPaneProps {
   onOpenAddAccount?: () => void;
-  onEnableDemo?: () => void;
+  onOpenSyncSettings?: () => void;
   onOpenAiSettings?: () => void;
 }
 
@@ -85,7 +85,7 @@ function getInitials(name: string | null, email: string): string {
 
 export function MessageReaderPane({
   onOpenAddAccount,
-  onEnableDemo,
+  onOpenSyncSettings,
   onOpenAiSettings,
 }: MessageReaderPaneProps = {}) {
   const {
@@ -320,14 +320,16 @@ export function MessageReaderPane({
                 <Plus className="w-4 h-4" />
                 <span>添加第一个邮箱账号</span>
               </button>
-              <button
-                type="button"
-                onClick={onEnableDemo}
-                className="flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-xl border border-black/12 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/8 text-zinc-700 dark:text-zinc-200 text-xs font-medium transition cursor-pointer"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                <span>加载演示数据试用</span>
-              </button>
+              {onOpenSyncSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSyncSettings}
+                  className="flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-xl border border-black/12 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/8 text-zinc-700 dark:text-zinc-200 text-xs font-medium transition cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5 text-[#007aff]" />
+                  <span>从远程同步恢复</span>
+                </button>
+              )}
             </div>
 
             <p className="text-[11px] text-zinc-400 dark:text-zinc-500">

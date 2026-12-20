@@ -1,5 +1,9 @@
 import { create } from 'zustand';
-import { isTauriEnvironment, mailApi } from '../services/mailApi';
+import {
+  DEFAULT_REMOTE_SYNC_CONFIG,
+  isTauriEnvironment,
+  mailApi,
+} from '../services/mailApi';
 import {
   checkForAppUpdate,
   FALLBACK_APP_VERSION,
@@ -101,7 +105,7 @@ interface MailState {
   reorderCategories: (categoryOrder: MessageCategory[]) => Promise<void>;
   setDemoMode: (enabled: boolean) => Promise<void>;
   syncNow: (accountId?: string | null) => Promise<void>;
-  showToast: (msg: string) => void;
+  showToast: (msg: string, durationMs?: number) => void;
   setUpdateProxyUrl: (url: string) => void;
   checkForUpdate: (opts?: { silent?: boolean; proxy?: string | null }) => Promise<void>;
   installAvailableUpdate: () => Promise<void>;
@@ -172,6 +176,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     activeAiProviderId: null,
     aiProviders: [],
     categoryOrder: ['primary', 'transactions', 'updates', 'promotions'],
+    remoteSync: { ...DEFAULT_REMOTE_SYNC_CONFIG },
   },
   accounts: [],
   folders: [],
@@ -204,17 +209,24 @@ export const useMailStore = create<MailState>((set, get) => ({
   aiDigestLastError: null,
   toast: null,
 
-  showToast: (msg: string) => {
+  showToast: (msg: string, durationMs = 3500) => {
     if (toastTimer) clearTimeout(toastTimer);
     set({ toast: msg });
-    toastTimer = setTimeout(() => set({ toast: null }), 3500);
+    toastTimer = setTimeout(() => set({ toast: null }), durationMs);
   },
 
   init: async () => {
-    const [settings, appVersion] = await Promise.all([
+    const [loadedSettings, appVersion] = await Promise.all([
       mailApi.getSettings(),
       getCurrentAppVersion(),
     ]);
+    const settings =
+      isTauriEnvironment() && loadedSettings.demoMode
+        ? { ...loadedSettings, demoMode: false }
+        : loadedSettings;
+    if (isTauriEnvironment() && loadedSettings.demoMode) {
+      void mailApi.updateSettings({ demoMode: false });
+    }
     applyThemeClass(settings.theme);
     const accounts = await mailApi.accountsList(settings.demoMode);
     const folders = await mailApi.foldersList(settings.demoMode, null);
@@ -238,6 +250,27 @@ export const useMailStore = create<MailState>((set, get) => ({
       window.setTimeout(() => {
         void get().checkForUpdate({ silent: true });
       }, 4000);
+    }
+
+    if (
+      isTauriEnvironment() &&
+      settings.remoteSync?.enabled &&
+      settings.remoteSync?.autoPullOnStartup &&
+      settings.remoteSync?.passphraseConfigured
+    ) {
+      void mailApi
+        .remoteSyncPull()
+        .then(async (res) => {
+          const freshSettings = await mailApi.getSettings();
+          set({ settings: freshSettings });
+          if (res.accountsCount > 0 || res.aiProvidersCount > 0) {
+            await get().refreshData();
+            get().showToast(`启动自动同步完成：已同步 ${res.accountsCount} 个账号`);
+          }
+        })
+        .catch(() => {
+          // Silent on startup; user can inspect or trigger manually in Settings -> Remote Sync
+        });
     }
 
     await get().refreshData();
@@ -271,7 +304,12 @@ export const useMailStore = create<MailState>((set, get) => ({
           get().showToast('邮件已投递成功');
           void get().refreshData();
         } else if (payload.status === 'failed') {
-          get().showToast(`发信重试中 (${payload.retryCount})：${payload.error ?? '网络异常'}`);
+          const errText = payload.error ?? '网络异常';
+          if (payload.retryCount >= 8 || errText.includes('参数无效')) {
+            get().showToast(`发信失败：${errText}`, 6500);
+          } else {
+            get().showToast(`发信重试中 (${payload.retryCount})：${errText}`, 5000);
+          }
         }
       },
       onAccountsReordered: (orderedIds) => {

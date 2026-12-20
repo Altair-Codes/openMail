@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Flag,
   Forward,
+  Loader2,
   Minus,
   Moon,
   PenSquare,
@@ -40,6 +41,7 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount, onOpenAiDigest }: T
     searchKeyword,
     searchLatencyMs,
     syncing,
+    aiDigestJob,
     updateStatus,
     availableUpdate,
     updateProgress,
@@ -206,11 +208,19 @@ export function TitleBar({ onOpenSettings, onOpenAddAccount, onOpenAiDigest }: T
           <button
             type="button"
             onClick={onOpenAiDigest}
-            title="AI 整理并生成今日邮件摘要"
+            title={
+              aiDigestJob
+                ? 'AI 摘要正在后台生成中，点击查看进度或停止'
+                : 'AI 整理并生成今日邮件摘要'
+            }
             className="flex items-center gap-1 px-2 py-1 rounded-lg bg-[#007aff]/10 hover:bg-[#007aff]/18 text-[#007aff] dark:text-sky-300 text-xs font-medium transition cursor-pointer"
           >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>AI 摘要</span>
+            {aiDigestJob ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5" />
+            )}
+            <span>{aiDigestJob ? '摘要生成中...' : 'AI 摘要'}</span>
           </button>
         )}
 

@@ -8,7 +8,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AccountSummary, AppSettings, AttachmentMeta, BulkDeleteMessagesInput, ComposeAttachmentInput,
     EmailParticipant, FolderSummary, MarkAllReadInput, MessageDetail, MessageListQuery,
-    MessageSummary, OutboxItem, PagedMessages, SendEmailInput, UpdateAccountInput,
+    MessageSummary, OutboxItem, PagedMessages, SavedAiDigest, SendEmailInput, UpdateAccountInput,
     WindowBoundsState,
 };
 use crate::security::file_crypto::FileCrypto;
@@ -1588,6 +1588,96 @@ impl Database {
             ",
             params![json],
         )?;
+        Ok(())
+    }
+
+    pub fn insert_ai_digest(&self, item: &SavedAiDigest) -> AppResult<()> {
+        let conn = self.lock()?;
+        let report_json =
+            serde_json::to_string(&item.report).map_err(|e| AppError::Internal(e.to_string()))?;
+        conn.execute(
+            "
+            INSERT OR REPLACE INTO ai_digests (
+              id, range, range_label, account_id, account_label,
+              provider_name, model, total_count, unread_count,
+              used_ai, report_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ",
+            params![
+                item.id,
+                item.range,
+                item.range_label,
+                item.account_id,
+                item.account_label,
+                item.provider_name,
+                item.model,
+                item.total_count as i64,
+                item.unread_count as i64,
+                if item.used_ai { 1i64 } else { 0i64 },
+                report_json,
+                item.created_at,
+            ],
+        )?;
+        // Trim older entries so history never grows unbounded in encrypted storage
+        conn.execute(
+            "
+            DELETE FROM ai_digests
+            WHERE id NOT IN (
+              SELECT id FROM ai_digests ORDER BY created_at DESC LIMIT 50
+            )
+            ",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_ai_digests(&self, limit: usize) -> AppResult<Vec<SavedAiDigest>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "
+            SELECT
+              id, range, range_label, account_id, account_label,
+              provider_name, model, total_count, unread_count,
+              used_ai, report_json, created_at
+            FROM ai_digests
+            ORDER BY created_at DESC
+            LIMIT ?1
+            ",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let report_json: String = r.get(10)?;
+            let report = serde_json::from_str(&report_json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok(SavedAiDigest {
+                id: r.get(0)?,
+                range: r.get(1)?,
+                range_label: r.get(2)?,
+                account_id: r.get(3)?,
+                account_label: r.get(4)?,
+                provider_name: r.get(5)?,
+                model: r.get(6)?,
+                total_count: r.get::<_, i64>(7)?.max(0) as usize,
+                unread_count: r.get::<_, i64>(8)?.max(0) as usize,
+                used_ai: r.get::<_, i64>(9)? != 0,
+                report,
+                created_at: r.get(11)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn delete_ai_digest(&self, id: &str) -> AppResult<()> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM ai_digests WHERE id = ?1", params![id])?;
         Ok(())
     }
 }

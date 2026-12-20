@@ -25,6 +25,7 @@ import type {
   OutboxDeliveryEventPayload,
   OutboxItem,
   PagedMessages,
+  SavedAiDigest,
   SaveAiProviderInput,
   SendEmailInput,
   UpdateAccountInput,
@@ -853,6 +854,21 @@ export const mailApi = {
       throw new Error('请在桌面客户端中使用 AI 功能');
     }
     return invoke<AiDigestReport>('ai_digest_messages', { payload });
+  },
+
+  async aiDigestCancel(taskId: string | null): Promise<number> {
+    if (!isTauriEnvironment()) return 0;
+    return invoke<number>('ai_digest_cancel', { taskId });
+  },
+
+  async aiDigestsList(limit = 50): Promise<SavedAiDigest[]> {
+    if (!isTauriEnvironment()) return [];
+    return invoke<SavedAiDigest[]>('ai_digests_list', { limit });
+  },
+
+  async aiDigestDelete(id: string): Promise<void> {
+    if (!isTauriEnvironment()) return;
+    return invoke<void>('ai_digest_delete', { id });
   },
 
   async aiComposeDraft(payload: AiComposeInput): Promise<AiComposeDraft> {

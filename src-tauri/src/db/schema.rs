@@ -130,6 +130,24 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS ai_digests (
+          id TEXT PRIMARY KEY,
+          range TEXT NOT NULL,
+          range_label TEXT NOT NULL,
+          account_id TEXT,
+          account_label TEXT NOT NULL,
+          provider_name TEXT,
+          model TEXT,
+          total_count INTEGER NOT NULL DEFAULT 0,
+          unread_count INTEGER NOT NULL DEFAULT 0,
+          used_ai INTEGER NOT NULL DEFAULT 0,
+          report_json TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_ai_digests_created
+          ON ai_digests(created_at DESC);
         ",
     )?;
 

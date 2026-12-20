@@ -2,7 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
+  Check,
   CheckCircle2,
+  ChevronDown,
   Loader2,
   Paperclip,
   RotateCcw,
@@ -20,6 +22,11 @@ import type {
   AppSettings,
   ComposeAttachmentInput,
 } from '../../types/mail';
+import {
+  EMAIL_ADDRESS_RE,
+  RecipientChipsInput,
+  splitAddressTokens,
+} from './RecipientChipsInput';
 
 function escapeHtml(text: string): string {
   return text
@@ -28,11 +35,58 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;');
 }
 
-function splitRecipients(raw: string): string[] {
-  return raw
-    .split(/[,;，；\s]+/)
-    .map((s) => s.trim())
-    .filter((s) => s.includes('@'));
+function providerBadgeMeta(provider: string): { label: string; cls: string } {
+  switch (provider) {
+    case 'gmail':
+      return {
+        label: 'Gmail',
+        cls: 'bg-rose-500/12 text-rose-600 dark:text-rose-300 border-rose-500/25',
+      };
+    case 'netease163':
+      return {
+        label: '163',
+        cls: 'bg-red-500/12 text-red-600 dark:text-red-300 border-red-500/25',
+      };
+    case 'qq':
+      return {
+        label: 'QQ',
+        cls: 'bg-sky-500/12 text-sky-600 dark:text-sky-300 border-sky-500/25',
+      };
+    case 'icloud':
+      return {
+        label: 'iCloud',
+        cls: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 border-indigo-500/25',
+      };
+    default:
+      return {
+        label: 'IMAP',
+        cls: 'bg-zinc-500/12 text-zinc-600 dark:text-zinc-300 border-zinc-500/25',
+      };
+  }
+}
+
+function formatAccountPrimaryLabel(acc: AccountSummary): { primary: string; secondary: string | null } {
+  const dn = acc.displayName.trim();
+  const em = acc.email.trim();
+  if (!dn || dn.toLowerCase() === em.toLowerCase()) {
+    return { primary: em, secondary: null };
+  }
+  return { primary: dn, secondary: em };
+}
+
+function dedupeAddresses(list: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
 }
 
 export function ComposeWindow() {
@@ -44,8 +98,11 @@ export function ComposeWindow() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
   const [senderId, setSenderId] = useState<string>('');
-  const [toRaw, setToRaw] = useState('');
-  const [ccRaw, setCcRaw] = useState('');
+  const [senderMenuOpen, setSenderMenuOpen] = useState(false);
+  const [toRecipients, setToRecipients] = useState<string[]>([]);
+  const [toDraft, setToDraft] = useState('');
+  const [ccRecipients, setCcRecipients] = useState<string[]>([]);
+  const [ccDraft, setCcDraft] = useState('');
   const [showCc, setShowCc] = useState(false);
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
@@ -99,14 +156,14 @@ export function ComposeWindow() {
           setInReplyTo(orig.messageId ?? null);
 
           if (mode === 'reply') {
-            setToRaw(orig.senderEmail);
+            setToRecipients([orig.senderEmail]);
             setSubject(orig.subject.startsWith('Re:') ? orig.subject : `Re: ${orig.subject}`);
           } else if (mode === 'replyAll') {
-            const allTargets = new Set<string>([
+            const allTargets = dedupeAddresses([
               orig.senderEmail,
               ...orig.recipients.map((r) => r.email).filter((e) => e !== origAccount?.email),
             ]);
-            setToRaw(Array.from(allTargets).join(', '));
+            setToRecipients(allTargets);
             setSubject(orig.subject.startsWith('Re:') ? orig.subject : `Re: ${orig.subject}`);
           } else if (mode === 'forward') {
             setSubject(orig.subject.startsWith('Fwd:') ? orig.subject : `Fwd: ${orig.subject}`);
@@ -131,6 +188,10 @@ export function ComposeWindow() {
     () => accounts.find((a) => a.id === senderId) ?? null,
     [accounts, senderId],
   );
+  const selectedAccountIdx = useMemo(
+    () => accounts.findIndex((a) => a.id === senderId),
+    [accounts, senderId],
+  );
 
   const accountsRef = useRef<AccountSummary[]>(accounts);
   useLayoutEffect(() => {
@@ -140,8 +201,24 @@ export function ComposeWindow() {
   const switchSenderAccount = useCallback((account: AccountSummary) => {
     setSenderId(account.id);
     setSignature(account.signature);
-    setStatusBanner(`已切换发件账号：${account.displayName} <${account.email}>`);
+    setSenderMenuOpen(false);
+    const label = formatAccountPrimaryLabel(account).primary;
+    setStatusBanner(`已切换发件账号：${label}`);
   }, []);
+
+  useEffect(() => {
+    if (!senderMenuOpen) return;
+    const close = () => setSenderMenuOpen(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [senderMenuOpen]);
 
   // Live sync when accounts are reordered in main window (updates dropdown & Alt+1~9 slots)
   useEffect(() => {
@@ -232,7 +309,8 @@ export function ComposeWindow() {
         currentSubject: subject.trim() || null,
         currentBody: body.trim() || null,
         replyToId,
-        recipientHint: toRaw.trim() || null,
+        recipientHint:
+          dedupeAddresses([...toRecipients, ...splitAddressTokens(toDraft)]).join(', ') || null,
       });
       setPrevDraftBeforeAi({ subject, body });
       setSubject(draft.subject);
@@ -255,10 +333,20 @@ export function ComposeWindow() {
 
   const handleSend = async () => {
     if (!selectedAccount || !settings) return;
-    const to = splitRecipients(toRaw);
-    const cc = splitRecipients(ccRaw);
+    const to = dedupeAddresses([...toRecipients, ...splitAddressTokens(toDraft)]);
+    const cc = dedupeAddresses([...ccRecipients, ...splitAddressTokens(ccDraft)]);
+    setToRecipients(to);
+    setToDraft('');
+    setCcRecipients(cc);
+    setCcDraft('');
+
     if (to.length === 0) {
       setStatusBanner('请填写至少一个有效的收件人邮箱地址');
+      return;
+    }
+    const invalidAddr = [...to, ...cc].find((addr) => !EMAIL_ADDRESS_RE.test(addr));
+    if (invalidAddr) {
+      setStatusBanner(`收件人邮箱格式无效：${invalidAddr}`);
       return;
     }
     setSending(true);
@@ -455,100 +543,163 @@ export function ComposeWindow() {
         </div>
       )}
 
-      {/* Sender Bar + Shortcut Chips */}
-      <div className="px-4 py-2.5 border-b border-black/6 dark:border-white/8 bg-zinc-50/50 dark:bg-zinc-900/40 space-y-2">
+      {/* Clear Sender Selector Dropdown (replaces horizontal scroll chips & duplicate email text) */}
+      <div className="px-4 py-2.5 border-b border-black/6 dark:border-white/8 bg-zinc-50/50 dark:bg-zinc-900/40">
         <div className="flex items-center gap-3">
           <span className="text-xs text-zinc-500 w-12 shrink-0">发件人</span>
-          <div className="flex-1 flex items-center gap-2 min-w-0">
-            {selectedAccount && (
-              <span
-                className="w-2.5 h-2.5 rounded-full shrink-0"
-                style={{ backgroundColor: selectedAccount.colorHex }}
-              />
-            )}
-            <select
+          <div className="relative flex-1 min-w-0">
+            <button
+              type="button"
               aria-label="发件账号"
-              value={senderId}
+              aria-expanded={senderMenuOpen}
+              aria-haspopup="listbox"
+              data-account-id={senderId}
               disabled={accounts.length === 0}
-              onChange={(e) => {
-                const found = accounts.find((a) => a.id === e.target.value);
-                if (found) switchSenderAccount(found);
-              }}
-              className="flex-1 h-8 px-2.5 rounded-lg bg-white dark:bg-zinc-900 border border-black/10 dark:border-white/12 text-xs font-medium focus:outline-none focus:border-[#007aff]"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => setSenderMenuOpen((v) => !v)}
+              className="w-full h-9 px-3 rounded-xl bg-white dark:bg-zinc-900 border border-black/10 dark:border-white/12 hover:border-[#007aff]/50 flex items-center justify-between gap-2 text-xs transition cursor-pointer disabled:opacity-50"
             >
-              {accounts.length === 0 ? (
-                <option value="">尚未绑定发件邮箱，请先在主窗口添加账号</option>
+              {selectedAccount ? (
+                (() => {
+                  const badge = providerBadgeMeta(selectedAccount.provider);
+                  const { primary, secondary } = formatAccountPrimaryLabel(selectedAccount);
+                  return (
+                    <span className="flex items-center gap-2 min-w-0 flex-1">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: selectedAccount.colorHex }}
+                      />
+                      <span
+                        className={`px-1.5 py-0.2 rounded text-[10px] font-semibold border shrink-0 ${badge.cls}`}
+                      >
+                        {badge.label}
+                      </span>
+                      <span className="font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                        {primary}
+                      </span>
+                      {secondary && (
+                        <span className="text-zinc-400 dark:text-zinc-500 truncate hidden sm:inline">
+                          {secondary}
+                        </span>
+                      )}
+                      {selectedAccountIdx >= 0 && selectedAccountIdx < 9 && (
+                        <span className="px-1.5 py-0.2 rounded bg-black/6 dark:bg-white/10 font-mono text-[10px] text-zinc-500 dark:text-zinc-300 shrink-0">
+                          Alt+{selectedAccountIdx + 1}
+                        </span>
+                      )}
+                      {settings?.defaultSendAccountId === selectedAccount.id && (
+                        <span className="px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
+                          默认
+                        </span>
+                      )}
+                    </span>
+                  );
+                })()
               ) : (
-                accounts.map((acc, idx) => (
-                  <option key={acc.id} value={acc.id}>
-                    [{idx < 9 ? `Alt+${idx + 1}` : idx + 1}]
-                    {settings?.defaultSendAccountId === acc.id ? ' [默认]' : ''} {acc.displayName} &lt;{acc.email}&gt; (
-                    {acc.smtpHost}:{acc.smtpPort})
-                  </option>
-                ))
+                <span className="text-zinc-400 truncate">
+                  尚未绑定发件邮箱，请先在主窗口添加账号
+                </span>
               )}
-            </select>
 
-            {selectedAccount && (
-              <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-black/5 dark:bg-white/8 text-zinc-600 dark:text-zinc-300">
-                <Shield className="w-3 h-3 text-emerald-500" />
-                {selectedAccount.autoAppendSent ? '发后自动补写已发送' : '服务端自动归档'}
-                {selectedAccount.proxyUrl ? ` · 代理通道` : ' · 直连'}
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* Quick 1-9 switcher pills */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pl-15 pb-0.5">
-          {accounts.slice(0, 9).map((acc, idx) => {
-            const active = acc.id === senderId;
-            return (
-              <button
-                key={acc.id}
-                type="button"
-                onClick={() => switchSenderAccount(acc)}
-                className={`shrink-0 flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] border transition cursor-pointer ${
-                  active
-                    ? 'bg-[#007aff] text-white border-transparent'
-                    : 'bg-white dark:bg-zinc-900 border-black/10 dark:border-white/10 text-zinc-600 dark:text-zinc-300 hover:border-[#007aff]/50'
-                }`}
-              >
-                <span className="font-mono opacity-75">Alt+{idx + 1}</span>
-                <span className="truncate max-w-[110px]">{acc.displayName}</span>
-                {settings?.defaultSendAccountId === acc.id && (
-                  <span
-                    className={`px-1 rounded text-[9.5px] leading-tight ${
-                      active
-                        ? 'bg-white/25 text-white'
-                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    }`}
-                  >
-                    默认
+              <span className="flex items-center gap-2 shrink-0">
+                {selectedAccount && (
+                  <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] bg-black/5 dark:bg-white/8 text-zinc-500 dark:text-zinc-300">
+                    <Shield className="w-3 h-3 text-emerald-500" />
+                    {selectedAccount.autoAppendSent ? '自动补写已发送' : '服务端归档'}
+                    {selectedAccount.proxyUrl ? ' · 代理' : ' · 直连'}
                   </span>
                 )}
-              </button>
-            );
-          })}
+                <ChevronDown
+                  className={`w-4 h-4 text-zinc-400 transition-transform ${
+                    senderMenuOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </span>
+            </button>
+
+            {senderMenuOpen && accounts.length > 0 && (
+              <div
+                role="listbox"
+                aria-label="选择发件账号列表"
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute left-0 right-0 top-full mt-1.5 z-50 max-h-72 overflow-y-auto mac-scrollbar py-1.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-black/10 dark:border-white/12 shadow-2xl text-xs"
+              >
+                {accounts.map((acc, idx) => {
+                  const active = acc.id === senderId;
+                  const badge = providerBadgeMeta(acc.provider);
+                  const { primary, secondary } = formatAccountPrimaryLabel(acc);
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      onClick={() => switchSenderAccount(acc)}
+                      className={`w-full px-3 py-2 flex items-center gap-2.5 text-left transition cursor-pointer ${
+                        active
+                          ? 'bg-[#007aff]/10 dark:bg-sky-400/15 text-[#007aff] dark:text-sky-200'
+                          : 'hover:bg-black/5 dark:hover:bg-white/8 text-zinc-800 dark:text-zinc-100'
+                      }`}
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: acc.colorHex }}
+                      />
+                      <span className="w-10 font-mono text-[10.5px] text-zinc-400 shrink-0">
+                        {idx < 9 ? `Alt+${idx + 1}` : `#${idx + 1}`}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.2 rounded text-[10px] font-semibold border shrink-0 ${badge.cls}`}
+                      >
+                        {badge.label}
+                      </span>
+                      <span className="flex-1 min-w-0 truncate">
+                        <span className="font-medium">{primary}</span>
+                        {secondary && (
+                          <span className="ml-1.5 text-[11px] text-zinc-400 dark:text-zinc-500">
+                            {secondary}
+                          </span>
+                        )}
+                      </span>
+                      {settings?.defaultSendAccountId === acc.id && (
+                        <span className="px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
+                          默认
+                        </span>
+                      )}
+                      <span className="w-4 flex justify-center shrink-0">
+                        {active && <Check className="w-3.5 h-3.5 text-[#007aff]" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
       {/* Recipients & Subject */}
       <div className="px-4 divide-y divide-black/6 dark:divide-white/8 text-xs">
-        <div className="flex items-center gap-3 py-2">
-          <span className="text-zinc-500 w-12 shrink-0">收件人</span>
-          <input
-            type="text"
-            value={toRaw}
-            onChange={(e) => setToRaw(e.target.value)}
-            placeholder="输入邮箱地址，多个地址用逗号分隔"
-            className="flex-1 bg-transparent focus:outline-none text-zinc-900 dark:text-zinc-100"
+        <div className="flex items-start gap-3 py-2">
+          <span className="text-zinc-500 w-12 shrink-0 pt-1.5">收件人</span>
+          <RecipientChipsInput
+            label="收件人邮箱"
+            placeholder="输入邮箱地址后按回车确认（支持粘贴多个）"
+            recipients={toRecipients}
+            draft={toDraft}
+            suggestions={accounts.map((a) => ({
+              email: a.email,
+              displayName: a.displayName,
+              colorHex: a.colorHex,
+            }))}
+            onChangeRecipients={setToRecipients}
+            onChangeDraft={setToDraft}
           />
           {!showCc && (
             <button
               type="button"
               onClick={() => setShowCc(true)}
-              className="text-zinc-400 hover:text-[#007aff] cursor-pointer"
+              className="text-zinc-400 hover:text-[#007aff] cursor-pointer pt-1.5 shrink-0"
             >
               抄送
             </button>
@@ -556,14 +707,20 @@ export function ComposeWindow() {
         </div>
 
         {showCc && (
-          <div className="flex items-center gap-3 py-2">
-            <span className="text-zinc-500 w-12 shrink-0">抄送</span>
-            <input
-              type="text"
-              value={ccRaw}
-              onChange={(e) => setCcRaw(e.target.value)}
-              placeholder="抄送邮箱（可选）"
-              className="flex-1 bg-transparent focus:outline-none text-zinc-900 dark:text-zinc-100"
+          <div className="flex items-start gap-3 py-2">
+            <span className="text-zinc-500 w-12 shrink-0 pt-1.5">抄送</span>
+            <RecipientChipsInput
+              label="抄送邮箱"
+              placeholder="输入抄送邮箱后按回车确认（可选）"
+              recipients={ccRecipients}
+              draft={ccDraft}
+              suggestions={accounts.map((a) => ({
+                email: a.email,
+                displayName: a.displayName,
+                colorHex: a.colorHex,
+              }))}
+              onChangeRecipients={setCcRecipients}
+              onChangeDraft={setCcDraft}
             />
           </div>
         )}

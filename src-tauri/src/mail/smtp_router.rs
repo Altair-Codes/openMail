@@ -2,7 +2,7 @@ use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
-use lettre::Message;
+use lettre::{Address, Message};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -101,7 +101,11 @@ impl OutboxRouter {
                 }
                 Err(err) => {
                     let is_network = matches!(err, AppError::Network(_));
-                    let next_retry = if is_network {
+                    let is_invalid = matches!(err, AppError::InvalidInput(_));
+                    let next_retry = if is_invalid {
+                        // Stop retrying permanent malformed address/input errors
+                        8
+                    } else if is_network {
                         item.retry_count
                     } else {
                         item.retry_count + 1
@@ -139,15 +143,52 @@ impl OutboxRouter {
     }
 }
 
+fn parse_recipient_mailbox(raw: &str, label: &str) -> AppResult<Mailbox> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(format!("{label}地址不能为空")));
+    }
+    if let Ok(addr) = trimmed.parse::<Address>() {
+        return Ok(Mailbox::new(None, addr));
+    }
+    if let Ok(mb) = trimmed.parse::<Mailbox>() {
+        return Ok(mb);
+    }
+    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if gt > lt {
+            let name_part = trimmed[..lt].trim().trim_matches('"').trim();
+            let addr_part = trimmed[lt + 1..gt].trim();
+            let addr: Address = addr_part
+                .parse()
+                .map_err(|e| AppError::InvalidInput(format!("{label} '{trimmed}' 无效: {e}")))?;
+            let name_opt = if name_part.is_empty() || name_part.eq_ignore_ascii_case(addr_part) {
+                None
+            } else {
+                Some(name_part.to_string())
+            };
+            return Ok(Mailbox::new(name_opt, addr));
+        }
+    }
+    Err(AppError::InvalidInput(format!("{label} '{trimmed}' 格式无效")))
+}
+
 pub fn build_mime_message(
     account: &AccountSummary,
     item: &PendingOutboxRow,
 ) -> AppResult<(Message, Vec<u8>, Option<String>)> {
-    let from_mb: Mailbox = format!("{} <{}>", account.display_name, account.email)
+    let clean_email = account.email.trim();
+    let from_addr: Address = clean_email
         .parse()
         .map_err(|e| AppError::InvalidInput(format!("发件人地址格式无效: {e}")))?;
+    let clean_name = account.display_name.trim();
+    let from_name = if clean_name.is_empty() || clean_name.eq_ignore_ascii_case(clean_email) {
+        None
+    } else {
+        Some(clean_name.to_string())
+    };
+    let from_mb = Mailbox::new(from_name, from_addr);
 
-    let msg_id = format!("<{}@{}>", uuid::Uuid::new_v4().simple(), account.email.split('@').nth(1).unwrap_or("openmail.local"));
+    let msg_id = format!("<{}@{}>", uuid::Uuid::new_v4().simple(), clean_email.split('@').nth(1).unwrap_or("openmail.local"));
     let mut builder = Message::builder()
         .from(from_mb)
         .message_id(Some(msg_id.clone()))
@@ -158,15 +199,11 @@ pub fn build_mime_message(
     }
 
     for to_addr in &item.to {
-        let mb: Mailbox = to_addr
-            .parse()
-            .map_err(|e| AppError::InvalidInput(format!("收件人 '{to_addr}' 无效: {e}")))?;
+        let mb = parse_recipient_mailbox(to_addr, "收件人")?;
         builder = builder.to(mb);
     }
     for cc_addr in &item.cc {
-        let mb: Mailbox = cc_addr
-            .parse()
-            .map_err(|e| AppError::InvalidInput(format!("抄送地址 '{cc_addr}' 无效: {e}")))?;
+        let mb = parse_recipient_mailbox(cc_addr, "抄送地址")?;
         builder = builder.cc(mb);
     }
 
@@ -358,4 +395,55 @@ fn strip_html(html: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_account(display_name: &str, email: &str) -> AccountSummary {
+        AccountSummary {
+            id: "acc-test".to_string(),
+            display_name: display_name.to_string(),
+            email: email.to_string(),
+            provider: "gmail".to_string(),
+            auth_type: "app_password".to_string(),
+            imap_host: "imap.gmail.com".to_string(),
+            imap_port: 993,
+            smtp_host: "smtp.gmail.com".to_string(),
+            smtp_port: 465,
+            proxy_url: None,
+            auto_append_sent: false,
+            signature: "Sent from openMail".to_string(),
+            color_hex: "#007aff".to_string(),
+            sync_status: "online".to_string(),
+            last_sync_at: None,
+            unread_count: 0,
+            status_detail: None,
+        }
+    }
+
+    #[test]
+    fn builds_mime_when_display_name_is_email_or_cjk_with_parens() {
+        let item = PendingOutboxRow {
+            id: "out-1".to_string(),
+            account_id: "acc-test".to_string(),
+            to: vec!["13069567633@163.com".to_string()],
+            cc: vec!["测试用户 <user@example.com>".to_string()],
+            subject: "测试主题".to_string(),
+            body_html: "<p>你好</p>".to_string(),
+            attachments: vec![],
+            in_reply_to: None,
+            retry_count: 0,
+        };
+
+        let acc_email_name = sample_account("song13069567633@gmail.com", "song13069567633@gmail.com");
+        let (_, raw1, _) = build_mime_message(&acc_email_name, &item).unwrap();
+        let text1 = String::from_utf8_lossy(&raw1);
+        assert!(text1.contains("From: song13069567633@gmail.com"));
+
+        let acc_cjk = sample_account("宋小华 (工作)", "song13069567633@gmail.com");
+        let (_, raw2, _) = build_mime_message(&acc_cjk, &item).unwrap();
+        assert!(!raw2.is_empty());
+    }
 }

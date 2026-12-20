@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { TitleBar } from './components/layout/TitleBar';
+import { AiDigestWorkspace } from './components/digest/AiDigestWorkspace';
 import { MessageListPane } from './components/list/MessageListPane';
 import { AccountWizardModal } from './components/modals/AccountWizardModal';
 import { AiDigestModal } from './components/modals/AiDigestModal';
@@ -17,9 +18,11 @@ export default function App() {
     messages,
     searchResults,
     selectedMessageId,
+    activeView,
     toast,
     init,
     selectMessage,
+    setActiveView,
     setPaneWidths,
     syncNow,
     setDemoMode,
@@ -206,6 +209,19 @@ export default function App() {
               setSettingsOpen(true);
             }}
           />
+        ) : activeView === 'ai_digest' ? (
+          <AiDigestWorkspace
+            onOpenMessage={(msgId) => {
+              setActiveView('mail');
+              void selectMessage(msgId);
+            }}
+            onOpenAiSettings={() => {
+              setSettingsTargetAcc(null);
+              setSettingsInitialTab('ai');
+              setSettingsAutoTest(false);
+              setSettingsOpen(true);
+            }}
+          />
         ) : (
           <div className="flex-1 min-h-0 flex overflow-hidden">
             <MessageListPane
@@ -255,7 +271,14 @@ export default function App() {
       <AiDigestModal
         open={aiDigestOpen}
         onClose={() => setAiDigestOpen(false)}
-        onOpenMessage={(msgId) => void selectMessage(msgId)}
+        onOpenMessage={(msgId) => {
+          setActiveView('mail');
+          void selectMessage(msgId);
+        }}
+        onOpenHistoryView={() => {
+          setAiDigestOpen(false);
+          setActiveView('ai_digest');
+        }}
         onOpenAiSettings={() => {
           setAiDigestOpen(false);
           setSettingsTargetAcc(null);

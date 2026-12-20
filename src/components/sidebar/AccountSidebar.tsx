@@ -11,6 +11,7 @@ import {
   Flag,
   GripVertical,
   Inbox,
+  Loader2,
   Pencil,
   Pipette,
   Plus,
@@ -18,6 +19,7 @@ import {
   Send,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { usePointerReorder } from '../../hooks/usePointerReorder';
@@ -166,8 +168,12 @@ export function AccountSidebar({
     folders,
     selectedAccountId,
     selectedFolderRole,
+    activeView,
     flaggedOnly,
+    aiDigestHistory,
+    aiDigestJob,
     selectScope,
+    setActiveView,
     reorderAccounts,
     syncNow,
     refreshData,
@@ -366,7 +372,10 @@ export function AccountSidebar({
               type="button"
               onClick={() => void selectScope(null, 'inbox')}
               className={navItemClass(
-                selectedAccountId === null && selectedFolderRole === 'inbox' && !flaggedOnly,
+                activeView === 'mail' &&
+                  selectedAccountId === null &&
+                  selectedFolderRole === 'inbox' &&
+                  !flaggedOnly,
               )}
             >
               <span className="flex items-center gap-2 truncate">
@@ -376,7 +385,10 @@ export function AccountSidebar({
               {totalUnread > 0 && (
                 <span
                   className={`px-1.5 py-0.2 rounded-full text-[11px] font-medium ${
-                    selectedAccountId === null && selectedFolderRole === 'inbox' && !flaggedOnly
+                    activeView === 'mail' &&
+                    selectedAccountId === null &&
+                    selectedFolderRole === 'inbox' &&
+                    !flaggedOnly
                       ? 'bg-white/25 text-white'
                       : 'bg-black/8 dark:bg-white/12 text-zinc-700 dark:text-zinc-200'
                   }`}
@@ -389,7 +401,9 @@ export function AccountSidebar({
             <button
               type="button"
               onClick={() => void selectScope(null, 'inbox', { flaggedOnly: true })}
-              className={navItemClass(selectedAccountId === null && flaggedOnly)}
+              className={navItemClass(
+                activeView === 'mail' && selectedAccountId === null && flaggedOnly,
+              )}
             >
               <span className="flex items-center gap-2 truncate">
                 <Flag className="w-4 h-4 shrink-0" />
@@ -400,7 +414,11 @@ export function AccountSidebar({
             <button
               type="button"
               onClick={() => void selectScope(null, 'sent')}
-              className={navItemClass(selectedAccountId === null && selectedFolderRole === 'sent')}
+              className={navItemClass(
+                activeView === 'mail' &&
+                  selectedAccountId === null &&
+                  selectedFolderRole === 'sent',
+              )}
             >
               <span className="flex items-center gap-2 truncate">
                 <Send className="w-4 h-4 shrink-0" />
@@ -411,7 +429,11 @@ export function AccountSidebar({
             <button
               type="button"
               onClick={() => void selectScope(null, 'drafts')}
-              className={navItemClass(selectedAccountId === null && selectedFolderRole === 'drafts')}
+              className={navItemClass(
+                activeView === 'mail' &&
+                  selectedAccountId === null &&
+                  selectedFolderRole === 'drafts',
+              )}
             >
               <span className="flex items-center gap-2 truncate">
                 <FileEdit className="w-4 h-4 shrink-0" />
@@ -423,7 +445,9 @@ export function AccountSidebar({
               type="button"
               onClick={() => void selectScope(null, 'archive')}
               className={navItemClass(
-                selectedAccountId === null && selectedFolderRole === 'archive',
+                activeView === 'mail' &&
+                  selectedAccountId === null &&
+                  selectedFolderRole === 'archive',
               )}
             >
               <span className="flex items-center gap-2 truncate">
@@ -435,12 +459,55 @@ export function AccountSidebar({
             <button
               type="button"
               onClick={() => void selectScope(null, 'trash')}
-              className={navItemClass(selectedAccountId === null && selectedFolderRole === 'trash')}
+              className={navItemClass(
+                activeView === 'mail' &&
+                  selectedAccountId === null &&
+                  selectedFolderRole === 'trash',
+              )}
             >
               <span className="flex items-center gap-2 truncate">
                 <Trash2 className="w-4 h-4 shrink-0" />
                 <span className="truncate">废纸篓</span>
               </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="sidebar-ai-digest-tab"
+              onClick={() => setActiveView('ai_digest')}
+              className={navItemClass(activeView === 'ai_digest')}
+            >
+              <span className="flex items-center gap-2 truncate">
+                {aiDigestJob ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4 shrink-0 text-[#007aff] group-hover:text-current" />
+                )}
+                <span className="truncate">AI 摘要</span>
+              </span>
+              {aiDigestJob ? (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium shrink-0 ${
+                    activeView === 'ai_digest'
+                      ? 'bg-white/25 text-white'
+                      : 'bg-[#007aff]/12 text-[#007aff] dark:text-sky-300'
+                  }`}
+                >
+                  生成中
+                </span>
+              ) : (
+                aiDigestHistory.length > 0 && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[11px] font-medium tabular-nums shrink-0 ${
+                      activeView === 'ai_digest'
+                        ? 'bg-white/25 text-white'
+                        : 'bg-black/8 dark:bg-white/12 text-zinc-700 dark:text-zinc-200'
+                    }`}
+                  >
+                    {aiDigestHistory.length}
+                  </span>
+                )
+              )}
             </button>
           </div>
         </section>

@@ -242,6 +242,7 @@ export interface AiDigestInput {
   providerId: string | null;
   useAi: boolean;
   applyReclassify: boolean;
+  taskId?: string | null;
 }
 
 export interface AiDigestHighlight {
@@ -283,6 +284,34 @@ export interface AiDigestReport {
   categories: AiDigestCategoryCard[];
   reclassifiedCount: number;
   aiError: string | null;
+}
+
+export interface SavedAiDigest {
+  id: string;
+  range: AiDigestRange;
+  rangeLabel: string;
+  accountId: string | null;
+  accountLabel: string;
+  providerName: string | null;
+  model: string | null;
+  totalCount: number;
+  unreadCount: number;
+  usedAi: boolean;
+  report: AiDigestReport;
+  createdAt: number;
+}
+
+export interface AiDigestJobState {
+  taskId: string;
+  range: AiDigestRange;
+  accountId: string | null;
+  accountLabel: string;
+  providerId: string | null;
+  providerName: string;
+  model: string | null;
+  applyReclassify: boolean;
+  totalCount: number;
+  startedAt: number;
 }
 
 export type AiComposeTone = 'formal' | 'concise' | 'friendly' | 'english' | 'polish';

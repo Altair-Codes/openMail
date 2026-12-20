@@ -112,6 +112,7 @@ pub fn run() {
                 sync_manager,
                 outbox_router,
                 bodies_dir,
+                ai_digest_tasks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             });
 
             if let Some(main_win) = app.get_webview_window("main") {
@@ -175,9 +176,20 @@ pub fn run() {
             commands::ai_set_active_provider,
             commands::ai_test_connection,
             commands::ai_digest_messages,
+            commands::ai_digest_cancel,
+            commands::ai_digests_list,
+            commands::ai_digest_delete,
             commands::ai_compose_draft,
             commands::ai_translate_message,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running openMail application");
+        .build(tauri::generate_context!())
+        .expect("error while building openMail application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.abort_all_ai_digest_tasks();
+                    state.sync_manager.stop_all_workers();
+                }
+            }
+        });
 }

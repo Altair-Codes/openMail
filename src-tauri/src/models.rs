@@ -297,6 +297,8 @@ pub struct AiDigestInput {
     pub provider_id: Option<String>,
     pub use_ai: bool,
     pub apply_reclassify: bool,
+    #[serde(default)]
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -346,6 +348,23 @@ pub struct AiDigestReport {
     pub categories: Vec<AiDigestCategoryCard>,
     pub reclassified_count: usize,
     pub ai_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAiDigest {
+    pub id: String,
+    pub range: String,
+    pub range_label: String,
+    pub account_id: Option<String>,
+    pub account_label: String,
+    pub provider_name: Option<String>,
+    pub model: Option<String>,
+    pub total_count: usize,
+    pub unread_count: usize,
+    pub used_ai: bool,
+    pub report: AiDigestReport,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -11,6 +11,9 @@ import {
 import { applyThemeDom, transitionThemeWithErosion } from '../utils/themeTransition';
 import type {
   AccountSummary,
+  AiDigestJobState,
+  AiDigestRange,
+  AiDigestReport,
   AppSettings,
   CategoryFilter,
   FolderRole,
@@ -18,6 +21,7 @@ import type {
   MessageCategory,
   MessageDetail,
   MessageSummary,
+  SavedAiDigest,
 } from '../types/mail';
 
 export type AppUpdateStatus =
@@ -43,6 +47,7 @@ interface MailState {
   selectedAccountId: string | null;
   selectedFolderRole: FolderRole;
   selectedCategory: CategoryFilter;
+  activeView: 'mail' | 'ai_digest';
   unreadOnly: boolean;
   flaggedOnly: boolean;
   searchKeyword: string;
@@ -61,6 +66,11 @@ interface MailState {
   markingAllRead: boolean;
   deletingMessages: boolean;
   allowRemoteImagesByMsgId: Record<string, boolean>;
+  aiDigestHistory: SavedAiDigest[];
+  selectedDigestId: string | null;
+  aiDigestJob: AiDigestJobState | null;
+  aiDigestLastReport: AiDigestReport | null;
+  aiDigestLastError: string | null;
   toast: string | null;
 
   init: () => Promise<void>;
@@ -95,6 +105,18 @@ interface MailState {
   setUpdateProxyUrl: (url: string) => void;
   checkForUpdate: (opts?: { silent?: boolean; proxy?: string | null }) => Promise<void>;
   installAvailableUpdate: () => Promise<void>;
+  setActiveView: (view: 'mail' | 'ai_digest') => void;
+  loadAiDigests: () => Promise<void>;
+  selectSavedDigest: (id: string | null) => void;
+  deleteSavedDigest: (id: string) => Promise<void>;
+  startAiDigestJob: (input: {
+    range: AiDigestRange;
+    accountId: string | null;
+    providerId: string | null;
+    applyReclassify: boolean;
+    totalCount: number;
+  }) => Promise<void>;
+  cancelAiDigestJob: () => Promise<void>;
 }
 
 const EMPTY_COUNTS: Record<MessageCategory, number> = {
@@ -156,6 +178,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   selectedAccountId: null,
   selectedFolderRole: 'inbox',
   selectedCategory: 'all',
+  activeView: 'mail',
   unreadOnly: false,
   flaggedOnly: false,
   searchKeyword: '',
@@ -174,6 +197,11 @@ export const useMailStore = create<MailState>((set, get) => ({
   markingAllRead: false,
   deletingMessages: false,
   allowRemoteImagesByMsgId: {},
+  aiDigestHistory: [],
+  selectedDigestId: null,
+  aiDigestJob: null,
+  aiDigestLastReport: null,
+  aiDigestLastError: null,
   toast: null,
 
   showToast: (msg: string) => {
@@ -190,6 +218,7 @@ export const useMailStore = create<MailState>((set, get) => ({
     applyThemeClass(settings.theme);
     const accounts = await mailApi.accountsList(settings.demoMode);
     const folders = await mailApi.foldersList(settings.demoMode, null);
+    const aiDigestHistory = await mailApi.aiDigestsList(50).catch(() => []);
 
     set({
       initialized: true,
@@ -197,6 +226,8 @@ export const useMailStore = create<MailState>((set, get) => ({
       settings,
       accounts,
       folders,
+      aiDigestHistory,
+      selectedDigestId: aiDigestHistory[0]?.id ?? null,
       selectedAccountId: null,
       selectedMessageId: accounts.length === 0 ? null : get().selectedMessageId,
       selectedMessageDetail: accounts.length === 0 ? null : get().selectedMessageDetail,
@@ -300,6 +331,7 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   selectScope: async (accountId, folderRole, opts) => {
     set({
+      activeView: 'mail',
       selectedAccountId: accountId,
       selectedFolderRole: folderRole,
       flaggedOnly: opts?.flaggedOnly ?? false,
@@ -772,5 +804,164 @@ export const useMailStore = create<MailState>((set, get) => ({
       });
       get().showToast(`安装更新失败：${msg}`);
     }
+  },
+
+  setActiveView: (view) => {
+    set({ activeView: view });
+  },
+
+  loadAiDigests: async () => {
+    try {
+      const list = await mailApi.aiDigestsList(50);
+      set((state) => ({
+        aiDigestHistory: list,
+        selectedDigestId:
+          state.selectedDigestId && list.some((item) => item.id === state.selectedDigestId)
+            ? state.selectedDigestId
+            : (list[0]?.id ?? null),
+      }));
+    } catch {
+      // ignore if unavailable
+    }
+  },
+
+  selectSavedDigest: (id) => {
+    set({ selectedDigestId: id });
+  },
+
+  deleteSavedDigest: async (id) => {
+    try {
+      await mailApi.aiDigestDelete(id);
+      set((state) => {
+        const nextList = state.aiDigestHistory.filter((item) => item.id !== id);
+        return {
+          aiDigestHistory: nextList,
+          selectedDigestId:
+            state.selectedDigestId === id ? (nextList[0]?.id ?? null) : state.selectedDigestId,
+        };
+      });
+      get().showToast('已删除摘要记录');
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  startAiDigestJob: async ({ range, accountId, providerId, applyReclassify, totalCount }) => {
+    const prevJob = get().aiDigestJob;
+    if (prevJob) {
+      await mailApi.aiDigestCancel(prevJob.taskId).catch(() => 0);
+    }
+
+    const { settings, accounts } = get();
+    const provider =
+      settings.aiProviders.find((p) => p.id === providerId) ??
+      settings.aiProviders.find(
+        (p) => p.id === settings.activeAiProviderId && p.apiKeyConfigured,
+      ) ??
+      settings.aiProviders.find((p) => p.apiKeyConfigured) ??
+      null;
+
+    const accountObj = accountId ? accounts.find((a) => a.id === accountId) ?? null : null;
+    const accountLabel = accountObj
+      ? accountObj.displayName.trim() || accountObj.email
+      : '所有收件箱';
+
+    const taskId = `digest-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const job: AiDigestJobState = {
+      taskId,
+      range,
+      accountId,
+      accountLabel,
+      providerId: provider?.id ?? providerId,
+      providerName: provider?.name ?? 'AI 模型',
+      model: provider?.model ?? null,
+      applyReclassify,
+      totalCount,
+      startedAt: Date.now(),
+    };
+
+    set({
+      aiDigestJob: job,
+      aiDigestLastError: null,
+    });
+
+    try {
+      const res = await mailApi.aiDigestMessages({
+        range,
+        accountId,
+        providerId: provider?.id ?? providerId,
+        useAi: true,
+        applyReclassify,
+        taskId,
+      });
+
+      // Ignore stale result if job was cancelled or replaced
+      if (get().aiDigestJob?.taskId !== taskId) {
+        return;
+      }
+
+      set({
+        aiDigestJob: null,
+        aiDigestLastReport: res,
+        aiDigestLastError: res.aiError ?? null,
+      });
+
+      if (res.usedAi && !res.aiError) {
+        const persisted = await mailApi.aiDigestsList(50).catch(() => []);
+        if (persisted.length > 0) {
+          set({
+            aiDigestHistory: persisted,
+            selectedDigestId: persisted[0].id,
+          });
+        } else {
+          // Keep freshly generated digest visible in memory when DB persistence isn't available (e.g. unit tests)
+          const localEntry: SavedAiDigest = {
+            id: taskId,
+            range,
+            rangeLabel: res.rangeLabel,
+            accountId,
+            accountLabel,
+            providerName: res.providerName,
+            model: res.model,
+            totalCount: res.totalCount,
+            unreadCount: res.unreadCount,
+            usedAi: true,
+            report: res,
+            createdAt: res.generatedAt,
+          };
+          set((state) => ({
+            aiDigestHistory: [localEntry, ...state.aiDigestHistory].slice(0, 50),
+            selectedDigestId: localEntry.id,
+          }));
+        }
+
+        if (applyReclassify && res.reclassifiedCount > 0) {
+          await get().refreshData();
+          get().showToast(`已生成摘要并重新归类 ${res.reclassifiedCount} 封邮件，可在「AI 摘要」查看`);
+        } else {
+          get().showToast('AI 摘要已生成，可在左侧「AI 摘要」栏目查看');
+        }
+      }
+    } catch (err) {
+      if (get().aiDigestJob?.taskId !== taskId) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      set({
+        aiDigestJob: null,
+        aiDigestLastError: msg,
+      });
+      if (!msg.includes('已取消')) {
+        get().showToast(`AI 摘要生成失败：${msg}`);
+      }
+    }
+  },
+
+  cancelAiDigestJob: async () => {
+    const job = get().aiDigestJob;
+    if (!job) return;
+    set({ aiDigestJob: null, aiDigestLastError: null });
+    await mailApi.aiDigestCancel(job.taskId).catch(() => 0);
+    get().showToast('已停止 AI 摘要生成并释放后台任务');
   },
 }));

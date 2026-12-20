@@ -9,6 +9,7 @@ import { AiDigestModal } from '../components/modals/AiDigestModal';
 import { SettingsModal } from '../components/modals/SettingsModal';
 import { MessageReaderPane } from '../components/reader/MessageReaderPane';
 import { AccountSidebar } from '../components/sidebar/AccountSidebar';
+import { AiDigestWorkspace } from '../components/digest/AiDigestWorkspace';
 import { mailApi } from '../services/mailApi';
 import { useMailStore } from '../stores/useMailStore';
 import {
@@ -35,6 +36,12 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       searchResults: null,
       syncing: false,
       syncingAccountId: null,
+      activeView: 'mail',
+      aiDigestHistory: [],
+      selectedDigestId: null,
+      aiDigestJob: null,
+      aiDigestLastReport: null,
+      aiDigestLastError: null,
       updateStatus: 'idle',
       availableUpdate: null,
       updateError: null,
@@ -89,7 +96,7 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     await useMailStore.getState().updateSettings({ demoMode: true });
     render(<ComposeWindow />);
     await waitFor(() => {
-      expect(screen.getAllByText(/Alt\+3/).length).toBeGreaterThan(0);
+      expect(screen.getByRole('button', { name: '发件账号' })).toBeEnabled();
       expect((screen.getByLabelText('签名档') as HTMLTextAreaElement).value).toContain(
         'Work Demo',
       );
@@ -173,7 +180,7 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
 
     render(<ComposeWindow />);
     await waitFor(() => {
-      expect(screen.getAllByText(/Alt\+1/).length).toBeGreaterThan(0);
+      expect(screen.getByRole('button', { name: '发件账号' })).toBeEnabled();
       expect((screen.getByLabelText('签名档') as HTMLTextAreaElement).value).toContain(
         'Dev Demo',
       );
@@ -1031,8 +1038,8 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     // 3. ComposeWindow with no accountId param selects the default send account
     render(<ComposeWindow />);
     await waitFor(() => {
-      const senderSelect = screen.getByLabelText('发件账号') as HTMLSelectElement;
-      expect(senderSelect.value).toBe(second.id);
+      const senderBtn = screen.getByRole('button', { name: '发件账号' });
+      expect(senderBtn).toHaveAttribute('data-account-id', second.id);
     });
   });
 
@@ -1544,6 +1551,214 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       expect(translateSpy).toHaveBeenCalledTimes(1);
     } finally {
       translateSpy.mockRestore();
+    }
+  });
+
+  it('keeps AI digest running after closing modal, cancels via abort API, and displays history with timestamps in sidebar workspace', async () => {
+    await useMailStore.getState().init();
+    useMailStore.setState((s) => ({
+      accounts: [
+        {
+          id: 'acc-1',
+          displayName: '工作邮箱',
+          email: 'work@example.com',
+          provider: 'gmail',
+          authType: 'app_password',
+          imapHost: 'imap.gmail.com',
+          imapPort: 993,
+          smtpHost: 'smtp.gmail.com',
+          smtpPort: 465,
+          proxyUrl: null,
+          autoAppendSent: false,
+          signature: '',
+          colorHex: '#007aff',
+          syncStatus: 'online',
+          lastSyncAt: 1700000000,
+          unreadCount: 0,
+          statusDetail: null,
+        },
+      ],
+      settings: {
+        ...s.settings,
+        activeAiProviderId: 'minimax',
+        aiProviders: [
+          {
+            id: 'minimax',
+            name: 'MiniMax',
+            baseUrl: 'https://api.minimaxi.com/v1',
+            model: 'MiniMax-M4',
+            proxyUrl: 'direct',
+            apiKeyConfigured: true,
+            apiKeyPreview: 'sk-m••••8888',
+          },
+        ],
+      },
+    }));
+
+    let resolveAi!: () => void;
+    const digestSpy = vi.spyOn(mailApi, 'aiDigestMessages').mockImplementation(async (input) => {
+      if (!input.useAi) {
+        return {
+          rangeLabel: '今日收件箱',
+          totalCount: 3,
+          unreadCount: 1,
+          senderCount: 2,
+          generatedAt: 1700000000,
+          usedAi: false,
+          providerName: null,
+          model: null,
+          overview: '今日共 3 封邮件。',
+          actionItems: [],
+          categories: [],
+          reclassifiedCount: 0,
+          aiError: null,
+        };
+      }
+      await new Promise<void>((resolve) => {
+        resolveAi = resolve;
+      });
+      return {
+        rangeLabel: '今日收件箱',
+        totalCount: 3,
+        unreadCount: 1,
+        senderCount: 2,
+        generatedAt: 1700003600,
+        usedAi: true,
+        providerName: 'MiniMax',
+        model: 'MiniMax-M4',
+        overview: '后台生成的摘要已归档。',
+        actionItems: [],
+        categories: [],
+        reclassifiedCount: 0,
+        aiError: null,
+      };
+    });
+    const cancelSpy = vi.spyOn(mailApi, 'aiDigestCancel').mockResolvedValue(1);
+
+    try {
+      const onClose = vi.fn();
+      const { unmount } = render(
+        <div>
+          <AccountSidebar
+            width={260}
+            onOpenAddAccount={() => {}}
+            onSelectAccountSettings={() => {}}
+          />
+          <AiDigestModal
+            open
+            onClose={onClose}
+            onOpenMessage={() => {}}
+            onOpenAiSettings={() => {}}
+          />
+        </div>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('今日共 3 封邮件。')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'AI 生成摘要' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('ai-digest-loading-overlay')).toBeInTheDocument();
+      });
+
+      // Closing modal keeps background job alive & sidebar shows 生成中
+      fireEvent.click(screen.getByRole('button', { name: '后台继续' }));
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(useMailStore.getState().aiDigestJob).not.toBeNull();
+      expect(screen.getByText('生成中')).toBeInTheDocument();
+
+      // Finish background job -> history stores entry with generated timestamp
+      resolveAi();
+      await waitFor(() => {
+        expect(useMailStore.getState().aiDigestJob).toBeNull();
+        expect(useMailStore.getState().aiDigestHistory).toHaveLength(1);
+      });
+      unmount();
+
+      // Open workspace and verify saved history & generation timestamp are visible
+      render(<AiDigestWorkspace onOpenMessage={() => {}} onOpenAiSettings={() => {}} />);
+      expect(screen.getByText('后台生成的摘要已归档。')).toBeInTheDocument();
+      expect(screen.getByText(/生成于/)).toBeInTheDocument();
+      expect(screen.getByText(/生成时间：/)).toBeInTheDocument();
+
+      // Starting another job and clicking 停止生成 calls backend cancel API
+      fireEvent.click(screen.getByRole('button', { name: 'AI 生成摘要' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('digest-workspace-running-card')).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getAllByRole('button', { name: /停止生成/ })[0]);
+      await waitFor(() => {
+        expect(cancelSpy).toHaveBeenCalledTimes(1);
+        expect(useMailStore.getState().aiDigestJob).toBeNull();
+      });
+    } finally {
+      digestSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it('converts typed recipients into removable chips and validates addresses without duplicating sender email in ComposeWindow', async () => {
+    const getSettingsSpy = vi.spyOn(mailApi, 'getSettings').mockResolvedValue({
+      ...useMailStore.getState().settings,
+      demoMode: true,
+    });
+    const listSpy = vi.spyOn(mailApi, 'accountsList').mockResolvedValue([
+      {
+        id: 'acc-email-dup',
+        displayName: 'song13069567633@gmail.com',
+        email: 'song13069567633@gmail.com',
+        provider: 'gmail',
+        authType: 'app_password',
+        imapHost: 'imap.gmail.com',
+        imapPort: 993,
+        smtpHost: 'smtp.gmail.com',
+        smtpPort: 587,
+        proxyUrl: 'http://127.0.0.1:7897',
+        autoAppendSent: false,
+        signature: 'Sent from openMail',
+        colorHex: '#e11d48',
+        syncStatus: 'online',
+        lastSyncAt: 1700000000,
+        unreadCount: 0,
+        statusDetail: null,
+      },
+    ]);
+
+    try {
+      render(<ComposeWindow />);
+      await waitFor(() => {
+        const senderBtn = screen.getByRole('button', { name: '发件账号' });
+        expect(senderBtn).toHaveAttribute('data-account-id', 'acc-email-dup');
+      });
+
+      // Sender label deduplicates identical displayName & email and shows Gmail badge
+      const senderBtn = screen.getByRole('button', { name: '发件账号' });
+      expect(senderBtn.textContent).toContain('Gmail');
+      expect(senderBtn.textContent?.match(/song13069567633@gmail\.com/g)).toHaveLength(1);
+
+      // Type recipient and press Enter -> turns into cohesive chip
+      const toInput = screen.getByLabelText('收件人邮箱');
+      fireEvent.change(toInput, { target: { value: '13069567633@163.com' } });
+      fireEvent.keyDown(toInput, { key: 'Enter' });
+
+      expect(screen.getAllByTestId('recipient-chip')).toHaveLength(1);
+      expect(screen.getByText('13069567633@163.com')).toBeInTheDocument();
+
+      // Paste multiple recipients -> splits into separate chips
+      fireEvent.paste(toInput, {
+        clipboardData: {
+          getData: () => 'alice@example.com, bob@example.com',
+        },
+      });
+      expect(screen.getAllByTestId('recipient-chip')).toHaveLength(3);
+
+      // Remove one chip via X button
+      fireEvent.click(screen.getByRole('button', { name: '移除 alice@example.com' }));
+      expect(screen.getAllByTestId('recipient-chip')).toHaveLength(2);
+    } finally {
+      getSettingsSpy.mockRestore();
+      listSpy.mockRestore();
     }
   });
 });

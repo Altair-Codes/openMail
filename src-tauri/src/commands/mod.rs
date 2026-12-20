@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
+use tokio::task::AbortHandle;
 use tracing::warn;
 
 use crate::ai::{
@@ -24,7 +25,7 @@ use crate::models::{
     AccountSummary, AiComposeDraft, AiComposeInput, AiDigestInput, AiDigestReport,
     AiProviderConfig, AiTestResult, AiTranslateInput, AiTranslateResult, AppPasswordAccountInput,
     AppSettings, BulkDeleteMessagesInput, FolderSummary, HealthReport, MarkAllReadInput,
-    MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages,
+    MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages, SavedAiDigest,
     SaveAiProviderInput, SendEmailInput, UpdateAccountInput,
 };
 use crate::platform::window::open_compose_window;
@@ -40,6 +41,38 @@ pub struct AppState {
     pub sync_manager: SyncManager,
     pub outbox_router: OutboxRouter,
     pub bodies_dir: PathBuf,
+    pub ai_digest_tasks: Arc<Mutex<HashMap<String, AbortHandle>>>,
+}
+
+impl AppState {
+    pub fn abort_all_ai_digest_tasks(&self) -> usize {
+        let Ok(mut guard) = self.ai_digest_tasks.lock() else {
+            return 0;
+        };
+        let count = guard.len();
+        for (_, handle) in guard.drain() {
+            handle.abort();
+        }
+        count
+    }
+}
+
+struct DigestTaskGuard {
+    tasks: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    task_id: String,
+    abort_handle: AbortHandle,
+    completed: bool,
+}
+
+impl Drop for DigestTaskGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.abort_handle.abort();
+        }
+        if let Ok(mut guard) = self.tasks.lock() {
+            guard.remove(&self.task_id);
+        }
+    }
 }
 
 #[tauri::command]
@@ -859,7 +892,138 @@ pub async fn ai_digest_messages(
             .find(|p| state.vault.load_ai_api_key(&p.id).ok().flatten().is_some());
     }
 
-    generate_mail_digest(&state.db, state.vault.as_ref(), &payload, provider_opt).await
+    if !payload.use_ai {
+        return generate_mail_digest(&state.db, state.vault.as_ref(), &payload, provider_opt).await;
+    }
+
+    let task_id = payload
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let db_cloned = state.db.clone();
+    let vault_cloned = Arc::clone(&state.vault);
+    let payload_cloned = payload.clone();
+    let provider_cloned = provider_opt.cloned();
+
+    let join_handle = tokio::spawn(async move {
+        generate_mail_digest(
+            &db_cloned,
+            vault_cloned.as_ref(),
+            &payload_cloned,
+            provider_cloned.as_ref(),
+        )
+        .await
+    });
+    let abort_handle = join_handle.abort_handle();
+
+    if let Ok(mut guard) = state.ai_digest_tasks.lock() {
+        if let Some(prev) = guard.insert(task_id.clone(), abort_handle.clone()) {
+            prev.abort();
+        }
+    }
+
+    let mut task_guard = DigestTaskGuard {
+        tasks: Arc::clone(&state.ai_digest_tasks),
+        task_id: task_id.clone(),
+        abort_handle,
+        completed: false,
+    };
+
+    let result = match join_handle.await {
+        Ok(res) => {
+            task_guard.completed = true;
+            res
+        }
+        Err(join_err) if join_err.is_cancelled() => {
+            task_guard.completed = true;
+            return Err(AppError::InvalidInput("已取消 AI 摘要生成".to_string()));
+        }
+        Err(join_err) => {
+            task_guard.completed = true;
+            return Err(AppError::Internal(format!("AI 摘要后台任务异常退出: {join_err}")));
+        }
+    };
+    drop(task_guard);
+
+    let report = result?;
+    if report.used_ai && report.ai_error.is_none() {
+        let account_label = match payload.account_id.as_deref() {
+            Some(aid) => state
+                .db
+                .get_account(aid)
+                .map(|a| {
+                    let dn = a.display_name.trim();
+                    if dn.is_empty() {
+                        a.email
+                    } else {
+                        dn.to_string()
+                    }
+                })
+                .unwrap_or_else(|_| "指定账号".to_string()),
+            None => "所有收件箱".to_string(),
+        };
+        let saved = SavedAiDigest {
+            id: uuid::Uuid::new_v4().to_string(),
+            range: payload.range.clone(),
+            range_label: report.range_label.clone(),
+            account_id: payload.account_id.clone(),
+            account_label,
+            provider_name: report.provider_name.clone(),
+            model: report.model.clone(),
+            total_count: report.total_count,
+            unread_count: report.unread_count,
+            used_ai: report.used_ai,
+            report: report.clone(),
+            created_at: report.generated_at,
+        };
+        if let Err(err) = state.db.insert_ai_digest(&saved) {
+            warn!("Failed to persist AI digest history: {err}");
+        }
+    }
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn ai_digest_cancel(
+    state: State<'_, AppState>,
+    task_id: Option<String>,
+) -> AppResult<usize> {
+    let target = task_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(tid) = target {
+        let mut guard = state
+            .ai_digest_tasks
+            .lock()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if let Some(handle) = guard.remove(tid) {
+            handle.abort();
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+    Ok(state.abort_all_ai_digest_tasks())
+}
+
+#[tauri::command]
+pub async fn ai_digests_list(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> AppResult<Vec<SavedAiDigest>> {
+    let lim = limit.unwrap_or(50).clamp(1, 100);
+    state.db.list_ai_digests(lim)
+}
+
+#[tauri::command]
+pub async fn ai_digest_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let clean = id.trim();
+    if clean.is_empty() {
+        return Err(AppError::InvalidInput("摘要记录 ID 不能为空".to_string()));
+    }
+    state.db.delete_ai_digest(clean)
 }
 
 #[tauri::command]

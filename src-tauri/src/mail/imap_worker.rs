@@ -162,6 +162,15 @@ impl SyncManager {
         }
     }
 
+    pub fn stop_all_workers(&self) {
+        if let Ok(mut guard) = self.workers.lock() {
+            for (_, handle) in guard.drain() {
+                let _ = handle.cancel_tx.send(true);
+                handle.join.abort();
+            }
+        }
+    }
+
     pub fn trigger_sync_now(&self, account_id: Option<&str>) {
         if let Ok(guard) = self.workers.lock() {
             for (id, handle) in guard.iter() {

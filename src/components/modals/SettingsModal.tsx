@@ -3,12 +3,14 @@ import {
   Activity,
   AlertTriangle,
   ArrowDownToLine,
+  ArrowLeftRight,
   CheckCircle2,
   ChevronDown,
   Cloud,
   CloudDownload,
   CloudUpload,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -23,6 +25,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { AI_PROVIDER_PRESETS } from '../../data/aiPresets';
@@ -39,6 +42,7 @@ import type {
 } from '../../types/mail';
 import { openExternalUrl, parseAccountDiagnosis } from '../../utils/accountDiagnostics';
 import { AccountColorPicker } from '../common/AccountColorPicker';
+import { AccountMigrationModal } from './AccountMigrationModal';
 
 type SettingsTab = 'general' | 'accounts' | 'sync' | 'ai' | 'oauth';
 
@@ -161,6 +165,9 @@ export function SettingsModal({
   const [pinMgrBusy, setPinMgrBusy] = useState(false);
   const [pinMgrError, setPinMgrError] = useState<string | null>(null);
 
+  const [migrationOpen, setMigrationOpen] = useState(false);
+  const [migrationMode, setMigrationMode] = useState<'export' | 'import'>('export');
+
   const resetRevealState = useCallback(() => {
     setUnlockPanelOpen(false);
     setUnlockPinInput('');
@@ -235,6 +242,7 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (migrationOpen) return;
       if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
         e.preventDefault();
         onClose();
@@ -242,10 +250,11 @@ export function SettingsModal({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open, migrationOpen, onClose]);
 
   useEffect(() => {
     if (!open) {
+      setMigrationOpen(false);
       loadedFormKeyRef.current = null;
       autoTestedKeyRef.current = null;
       loadedAiKeyRef.current = null;
@@ -1907,16 +1916,29 @@ export function SettingsModal({
           (accounts.length === 0 ? (
             <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 text-zinc-400 p-6">
               <div>当前模式下暂无账号</div>
-              {onOpenAddAccount && (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {onOpenAddAccount && (
+                  <button
+                    type="button"
+                    onClick={onOpenAddAccount}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>添加邮箱账号</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={onOpenAddAccount}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#007aff] text-white font-medium hover:bg-[#0066d6] cursor-pointer"
+                  onClick={() => {
+                    setMigrationMode('import');
+                    setMigrationOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-black/12 dark:border-white/15 text-zinc-700 dark:text-zinc-200 hover:bg-black/5 dark:hover:bg-white/10 font-medium cursor-pointer"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>添加邮箱账号</span>
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>导入迁移账号</span>
                 </button>
-              )}
+              </div>
             </div>
           ) : (
             <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -1973,8 +1995,8 @@ export function SettingsModal({
                     );
                   })}
                 </div>
-                {onOpenAddAccount && (
-                  <div className="p-2 border-t border-black/6 dark:border-white/8 shrink-0">
+                <div className="p-2 border-t border-black/6 dark:border-white/8 shrink-0 space-y-1.5">
+                  {onOpenAddAccount && (
                     <button
                       type="button"
                       onClick={onOpenAddAccount}
@@ -1983,8 +2005,19 @@ export function SettingsModal({
                       <Plus className="w-3.5 h-3.5" />
                       <span>添加邮箱账号</span>
                     </button>
-                  </div>
-                )}
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMigrationMode('export');
+                      setMigrationOpen(true);
+                    }}
+                    className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg border border-black/10 dark:border-white/12 text-zinc-600 dark:text-zinc-300 hover:border-[#007aff] hover:text-[#007aff] hover:bg-[#007aff]/6 transition cursor-pointer"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                    <span>迁移账号（导出 / 导入）</span>
+                  </button>
+                </div>
               </div>
 
               {/* Right editor panel */}
@@ -2303,6 +2336,43 @@ export function SettingsModal({
                       <CloudDownload className="w-3.5 h-3.5" />
                     )}
                     <span>从远程拉取同步</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Offline encrypted account migration */}
+              <div className="p-3.5 rounded-xl border border-black/8 dark:border-white/10 bg-zinc-50/70 dark:bg-zinc-800/40 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-medium flex items-center gap-1.5">
+                    <ArrowLeftRight className="w-3.5 h-3.5 text-[#007aff]" />
+                    <span>本地离线迁移（无需远程服务器）</span>
+                  </div>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    导出加密账号文件（`.openmail.json`）后，直接拷贝到另一台 openMail 客户端导入。
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMigrationMode('export');
+                      setMigrationOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/15 bg-white dark:bg-zinc-900 hover:bg-black/5 dark:hover:bg-white/10 font-medium cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>导出账号文件</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMigrationMode('import');
+                      setMigrationOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#007aff] text-white hover:bg-[#0066d6] font-medium cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>导入账号文件</span>
                   </button>
                 </div>
               </div>
@@ -2712,6 +2782,17 @@ export function SettingsModal({
           </div>
         )}
       </div>
+
+      <AccountMigrationModal
+        open={migrationOpen}
+        initialMode={migrationMode}
+        onClose={() => setMigrationOpen(false)}
+        onImported={async () => {
+          const fresh = await mailApi.getSettings();
+          useMailStore.setState({ settings: fresh });
+          await refreshData();
+        }}
+      />
     </div>
   );
 }

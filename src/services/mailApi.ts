@@ -1,6 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  AccountMigrationExportInput,
+  AccountMigrationExportResult,
+  AccountMigrationImportInput,
+  AccountMigrationImportItemResult,
+  AccountMigrationImportResult,
+  AccountMigrationPreview,
+  AccountMigrationPreviewInput,
   AccountSummary,
   AiComposeDraft,
   AiComposeInput,
@@ -234,6 +241,74 @@ export function saveLocalSettings(patch: Partial<AppSettings>): AppSettings {
 function toSummary(detail: MessageDetail): MessageSummary {
   const { bodyText: _bt, bodyHtml: _bh, attachments: _att, ...summary } = detail;
   return summary;
+}
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (const b of bytes) {
+    bin += String.fromCharCode(b);
+  }
+  return btoa(bin);
+}
+
+function base64ToUtf8(b64: string): string {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+interface SandboxMigrationPayload {
+  schemaVersion: number;
+  exportedAt: number;
+  accounts: Array<AccountSummary & { password: string | null }>;
+  hasGmailOAuthClient: boolean;
+  defaultSendAccountEmail: string | null;
+}
+
+function decodeSandboxMigrationEnvelope(
+  rawContent: string,
+  passphrase: string,
+): SandboxMigrationPayload {
+  if (rawContent.length > 5 * 1024 * 1024) {
+    throw new Error('迁移文件体积超过 5 MB 限制');
+  }
+  const pass = passphrase.trim();
+  if (pass.length < 6) {
+    throw new Error('迁移文件加密口令至少需要 6 个字符');
+  }
+  const cleaned = rawContent.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) {
+    throw new Error('迁移文件内容为空，请选择有效的 .openmail.json 文件');
+  }
+  let env: {
+    schema?: string;
+    version?: number;
+    passphraseCheck?: string;
+    ciphertextB64?: string;
+  };
+  try {
+    env = JSON.parse(cleaned);
+  } catch {
+    throw new Error('迁移文件格式无效，不是受支持的 openMail 账号迁移文件');
+  }
+  if (env.schema !== 'openmail.account.migration') {
+    throw new Error('迁移文件标识不匹配，请选择 openMail 导出的账号迁移文件');
+  }
+  if (env.version !== 1 || !env.ciphertextB64) {
+    throw new Error('不支持的迁移文件版本');
+  }
+  if (env.passphraseCheck !== utf8ToBase64(pass)) {
+    throw new Error('迁移口令错误，或迁移文件已损坏');
+  }
+  try {
+    return JSON.parse(base64ToUtf8(env.ciphertextB64)) as SandboxMigrationPayload;
+  } catch {
+    throw new Error('解析解密后的迁移数据失败');
+  }
 }
 
 export const mailApi = {
@@ -1083,6 +1158,221 @@ export const mailApi = {
       throw new Error('请在桌面客户端中使用 AI 功能');
     }
     return invoke<AiTranslateResult>('ai_translate_message', { payload });
+  },
+
+  async accountsMigrationExport(
+    payload: AccountMigrationExportInput,
+    demoMode: boolean,
+  ): Promise<AccountMigrationExportResult> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      if (sb.vaultPin !== null && sb.vaultPin !== (payload.pin ?? '')) {
+        throw new Error('解锁 PIN / 密码错误');
+      }
+      const pass = payload.passphrase.trim();
+      if (pass.length < 6) {
+        throw new Error('迁移文件加密口令至少需要 6 个字符');
+      }
+      const idSet = new Set(payload.accountIds.map((s) => s.trim()).filter(Boolean));
+      if (idSet.size === 0) {
+        throw new Error('请至少选择一个要导出的账号');
+      }
+      const matched = sb.accounts.filter((a) => idSet.has(a.id));
+      if (matched.length === 0) {
+        throw new Error('未找到可导出的邮箱账号');
+      }
+
+      const settings = loadLocalSettings();
+      const missingSecretEmails: string[] = [];
+      let defaultSendAccountEmail: string | null = null;
+      let hasOAuth = false;
+
+      const records = matched.map((acc) => {
+        if (acc.authType === 'oauth2') hasOAuth = true;
+        if (settings.defaultSendAccountId === acc.id) {
+          defaultSendAccountEmail = acc.email;
+        }
+        const pwd = sb.accountPasswords.get(acc.id) ?? null;
+        if (!pwd) missingSecretEmails.push(acc.email);
+        return {
+          ...acc,
+          password: pwd,
+        };
+      });
+
+      const exportedAt = Math.floor(Date.now() / 1000);
+      const inner = JSON.stringify({
+        schemaVersion: 1,
+        exportedAt,
+        accounts: records,
+        hasGmailOAuthClient: hasOAuth && settings.gmailClientIdConfigured,
+        defaultSendAccountEmail,
+      });
+      const encodedPayload = utf8ToBase64(inner);
+      const content = JSON.stringify(
+        {
+          schema: 'openmail.account.migration',
+          version: 1,
+          kdf: 'demo-sandbox',
+          passphraseCheck: utf8ToBase64(pass),
+          ciphertextB64: encodedPayload,
+          exportedAt,
+          accountCount: records.length,
+        },
+        null,
+        2,
+      );
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+      return {
+        fileName: `openmail-accounts-${stamp}.openmail.json`,
+        content,
+        exportedAt,
+        accountsCount: records.length,
+        includesGmailOAuthClient: hasOAuth && settings.gmailClientIdConfigured,
+        missingSecretEmails,
+        message: `已加密导出 ${records.length} 个账号及授权凭据`,
+      };
+    }
+    return invoke<AccountMigrationExportResult>('accounts_migration_export', { payload });
+  },
+
+  async accountsMigrationPreview(
+    payload: AccountMigrationPreviewInput,
+    demoMode: boolean,
+  ): Promise<AccountMigrationPreview> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const parsed = decodeSandboxMigrationEnvelope(payload.content, payload.passphrase);
+      const existing = new Set(sb.accounts.map((a) => a.email.trim().toLowerCase()));
+      return {
+        schemaVersion: parsed.schemaVersion,
+        exportedAt: parsed.exportedAt,
+        accounts: parsed.accounts.map((acc) => ({
+          id: acc.id,
+          displayName: acc.displayName,
+          email: acc.email,
+          provider: acc.provider,
+          authType: acc.authType,
+          imapHost: acc.imapHost,
+          imapPort: acc.imapPort,
+          smtpHost: acc.smtpHost,
+          smtpPort: acc.smtpPort,
+          colorHex: acc.colorHex,
+          hasSecret: Boolean(acc.password),
+          alreadyExists: existing.has(acc.email.trim().toLowerCase()),
+        })),
+        hasGmailOAuthClient: parsed.hasGmailOAuthClient,
+        defaultSendAccountEmail: parsed.defaultSendAccountEmail,
+      };
+    }
+    return invoke<AccountMigrationPreview>('accounts_migration_preview', { payload });
+  },
+
+  async accountsMigrationImport(
+    payload: AccountMigrationImportInput,
+    demoMode: boolean,
+  ): Promise<AccountMigrationImportResult> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      if (payload.conflictStrategy !== 'skip' && payload.conflictStrategy !== 'overwrite') {
+        throw new Error('冲突处理策略仅支持 skip 或 overwrite');
+      }
+      const selected = new Set(
+        payload.selectedEmails.map((s) => s.trim().toLowerCase()).filter(Boolean),
+      );
+      if (selected.size === 0) {
+        throw new Error('请至少选择一个要导入的账号');
+      }
+      const parsed = decodeSandboxMigrationEnvelope(payload.content, payload.passphrase);
+      let importedCount = 0;
+      let updatedCount = 0;
+      let skippedCount = 0;
+      const items: AccountMigrationImportItemResult[] = [];
+
+      for (const acc of parsed.accounts) {
+        const lower = acc.email.trim().toLowerCase();
+        if (!selected.has(lower)) continue;
+        const existing = sb.accounts.find((item) => item.email.trim().toLowerCase() === lower);
+        if (existing && payload.conflictStrategy === 'skip') {
+          skippedCount += 1;
+          items.push({
+            email: acc.email,
+            displayName: acc.displayName,
+            action: 'skipped',
+            hasSecret: Boolean(acc.password),
+            note: '本机已存在同邮箱账号，已跳过',
+          });
+          continue;
+        }
+        const effectiveId = existing
+          ? existing.id
+          : sb.accounts.some((item) => item.id === acc.id)
+            ? `acc-migrated-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+            : acc.id;
+        const nextAcc: AccountSummary = {
+          id: effectiveId,
+          displayName: acc.displayName,
+          email: acc.email,
+          provider: acc.provider,
+          authType: acc.authType,
+          imapHost: acc.imapHost,
+          imapPort: acc.imapPort,
+          smtpHost: acc.smtpHost,
+          smtpPort: acc.smtpPort,
+          proxyUrl: acc.proxyUrl ?? null,
+          autoAppendSent: acc.autoAppendSent ?? true,
+          signature: acc.signature ?? '',
+          colorHex: acc.colorHex,
+          syncStatus: 'online',
+          lastSyncAt: Math.floor(Date.now() / 1000),
+          unreadCount: existing?.unreadCount ?? 0,
+          statusDetail: '迁移导入成功',
+        };
+        if (existing) {
+          const idx = sb.accounts.findIndex((item) => item.id === existing.id);
+          if (idx >= 0) sb.accounts[idx] = nextAcc;
+          updatedCount += 1;
+        } else {
+          sb.accounts.push(nextAcc);
+          sb.folders.push(...createDemoFolders([nextAcc]));
+          importedCount += 1;
+        }
+        if (acc.password) {
+          sb.accountPasswords.set(effectiveId, acc.password);
+        }
+        items.push({
+          email: acc.email,
+          displayName: acc.displayName,
+          action: existing ? 'updated' : 'imported',
+          hasSecret: Boolean(acc.password),
+          note: acc.password ? null : '该账号迁移包内未含凭据，请在账号设置中补充授权码',
+        });
+      }
+
+      if (parsed.defaultSendAccountEmail) {
+        const currentSettings = loadLocalSettings();
+        if (!currentSettings.defaultSendAccountId) {
+          const match = sb.accounts.find(
+            (a) => a.email.toLowerCase() === parsed.defaultSendAccountEmail?.toLowerCase(),
+          );
+          if (match) {
+            saveLocalSettings({ defaultSendAccountId: match.id });
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        importedCount,
+        updatedCount,
+        skippedCount,
+        gmailOAuthClientImported: parsed.hasGmailOAuthClient,
+        items,
+        message: `迁移导入完成：新增 ${importedCount} 个、覆盖更新 ${updatedCount} 个、跳过 ${skippedCount} 个账号`,
+      };
+    }
+    return invoke<AccountMigrationImportResult>('accounts_migration_import', { payload });
   },
 
   resetDemoSandbox() {

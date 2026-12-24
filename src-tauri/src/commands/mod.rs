@@ -6,6 +6,9 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::task::AbortHandle;
 use tracing::warn;
 
+use crate::account_migration::{
+    export_accounts_migration, import_accounts_migration, preview_accounts_migration,
+};
 use crate::ai::{
     generate_ai_compose, generate_ai_translation, generate_mail_digest, mask_api_key,
     normalize_chat_completions_url, test_ai_provider,
@@ -22,6 +25,8 @@ use crate::mail::proxy_dial::{
 };
 use crate::mail::smtp_router::OutboxRouter;
 use crate::models::{
+    AccountMigrationExportInput, AccountMigrationExportResult, AccountMigrationImportInput,
+    AccountMigrationImportResult, AccountMigrationPreview, AccountMigrationPreviewInput,
     AccountSummary, AiComposeDraft, AiComposeInput, AiDigestInput, AiDigestReport,
     AiProviderConfig, AiTestResult, AiTranslateInput, AiTranslateResult, AppPasswordAccountInput,
     AppSettings, BulkDeleteMessagesInput, FolderSummary, HealthReport, MarkAllReadInput,
@@ -1287,4 +1292,42 @@ pub async fn ai_translate_message(
         &payload.target_lang,
     )
     .await
+}
+
+#[tauri::command]
+pub async fn accounts_migration_export(
+    state: State<'_, AppState>,
+    payload: AccountMigrationExportInput,
+) -> AppResult<AccountMigrationExportResult> {
+    if state.vault.load_vault_pin()?.is_some() {
+        let pin = payload.pin.as_deref().unwrap_or("");
+        verify_existing_pin(&state, pin)?;
+    }
+    export_accounts_migration(
+        &state.db,
+        &state.vault,
+        &payload.account_ids,
+        &payload.passphrase,
+    )
+}
+
+#[tauri::command]
+pub async fn accounts_migration_preview(
+    state: State<'_, AppState>,
+    payload: AccountMigrationPreviewInput,
+) -> AppResult<AccountMigrationPreview> {
+    preview_accounts_migration(&state.db, &payload.content, &payload.passphrase)
+}
+
+#[tauri::command]
+pub async fn accounts_migration_import(
+    state: State<'_, AppState>,
+    payload: AccountMigrationImportInput,
+) -> AppResult<AccountMigrationImportResult> {
+    import_accounts_migration(
+        &state.db,
+        &state.vault,
+        Some(&state.sync_manager),
+        &payload,
+    )
 }

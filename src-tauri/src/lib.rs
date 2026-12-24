@@ -1,3 +1,4 @@
+pub mod account_migration;
 pub mod ai;
 pub mod auth;
 pub mod commands;
@@ -189,6 +190,9 @@ pub fn run() {
             commands::ai_digest_delete,
             commands::ai_compose_draft,
             commands::ai_translate_message,
+            commands::accounts_migration_export,
+            commands::accounts_migration_preview,
+            commands::accounts_migration_import,
         ])
         .build(tauri::generate_context!())
         .expect("error while building openMail application")

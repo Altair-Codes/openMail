@@ -1971,3 +1971,220 @@ fn app_settings_persists_auto_load_remote_images_and_defaults_legacy_json() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn account_migration_export_preview_and_import_handles_credentials_and_conflicts() {
+    use crate::account_migration::{
+        export_accounts_migration, import_accounts_migration, preview_accounts_migration,
+    };
+    use crate::models::AccountMigrationImportInput;
+    use crate::security::vault::GmailOAuthClientSecret;
+
+    let dir_src = temp_test_dir("migration-src");
+    let src_vault: Arc<dyn VaultStore> = Arc::new(MemoryVault::new());
+    let src_master = src_vault.get_or_create_master_key().unwrap();
+    let src_db = Database::open_encrypted(&dir_src.join("mail.db"), &src_master).unwrap();
+
+    src_db
+        .insert_or_update_account(&NewAccountRecord {
+            id: "acc-src-163".to_string(),
+            display_name: "网易工作".to_string(),
+            email: "work@163.com".to_string(),
+            provider: "netease163".to_string(),
+            auth_type: "app_password".to_string(),
+            credential_key: "openmail:acc-src-163".to_string(),
+            imap_host: "imap.163.com".to_string(),
+            imap_port: 993,
+            smtp_host: "smtp.163.com".to_string(),
+            smtp_port: 465,
+            proxy_url: Some("system".to_string()),
+            auto_append_sent: true,
+            signature: "Sent from work".to_string(),
+            color_hex: "#e11d48".to_string(),
+        })
+        .unwrap();
+    src_vault
+        .save_account_secret(
+            "acc-src-163",
+            &AccountSecret {
+                password: Some("APP_PASS_163".to_string()),
+                access_token: None,
+                refresh_token: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+
+    src_db
+        .insert_or_update_account(&NewAccountRecord {
+            id: "acc-src-gmail".to_string(),
+            display_name: "Gmail OAuth".to_string(),
+            email: "alice@gmail.com".to_string(),
+            provider: "gmail".to_string(),
+            auth_type: "oauth2".to_string(),
+            credential_key: "openmail:acc-src-gmail".to_string(),
+            imap_host: "imap.gmail.com".to_string(),
+            imap_port: 993,
+            smtp_host: "smtp.gmail.com".to_string(),
+            smtp_port: 465,
+            proxy_url: Some("http://127.0.0.1:7897".to_string()),
+            auto_append_sent: false,
+            signature: "Best, Alice".to_string(),
+            color_hex: "#007aff".to_string(),
+        })
+        .unwrap();
+    src_vault
+        .save_account_secret(
+            "acc-src-gmail",
+            &AccountSecret {
+                password: None,
+                access_token: Some("ya29.access".to_string()),
+                refresh_token: Some("1//refresh".to_string()),
+                expires_at: Some(1_800_000_000),
+            },
+        )
+        .unwrap();
+    src_vault
+        .save_gmail_oauth_client(&GmailOAuthClientSecret {
+            client_id: "demo-client.apps.googleusercontent.com".to_string(),
+            client_secret: Some("demo-secret".to_string()),
+        })
+        .unwrap();
+
+    let mut src_settings = src_db.load_app_settings().unwrap();
+    src_settings.default_send_account_id = Some("acc-src-163".to_string());
+    src_db.save_app_settings(&src_settings).unwrap();
+
+    // 1. Export both accounts into encrypted envelope
+    let exported = export_accounts_migration(
+        &src_db,
+        &src_vault,
+        &["acc-src-163".to_string(), "acc-src-gmail".to_string()],
+        "migrate-pass-2026",
+    )
+    .unwrap();
+    assert_eq!(exported.accounts_count, 2);
+    assert!(exported.includes_gmail_oauth_client);
+    assert!(exported.missing_secret_emails.is_empty());
+    assert!(!exported.content.contains("APP_PASS_163"));
+    assert!(!exported.content.contains("1//refresh"));
+
+    // 2. Wrong passphrase fails preview & import
+    assert!(preview_accounts_migration(&src_db, &exported.content, "wrong-pass").is_err());
+
+    // 3. Preview & import into fresh target database
+    let dir_dst = temp_test_dir("migration-dst");
+    let dst_vault: Arc<dyn VaultStore> = Arc::new(MemoryVault::new());
+    let dst_master = dst_vault.get_or_create_master_key().unwrap();
+    let dst_db = Database::open_encrypted(&dir_dst.join("mail.db"), &dst_master).unwrap();
+
+    let preview =
+        preview_accounts_migration(&dst_db, &exported.content, "migrate-pass-2026").unwrap();
+    assert_eq!(preview.accounts.len(), 2);
+    assert!(preview.has_gmail_oauth_client);
+    assert_eq!(
+        preview.default_send_account_email.as_deref(),
+        Some("work@163.com")
+    );
+    assert!(preview.accounts.iter().all(|a| a.has_secret && !a.already_exists));
+
+    let import_res = import_accounts_migration(
+        &dst_db,
+        &dst_vault,
+        None,
+        &AccountMigrationImportInput {
+            content: exported.content.clone(),
+            passphrase: "migrate-pass-2026".to_string(),
+            selected_emails: vec!["work@163.com".to_string(), "alice@gmail.com".to_string()],
+            conflict_strategy: "skip".to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(import_res.imported_count, 2);
+    assert_eq!(import_res.updated_count, 0);
+    assert_eq!(import_res.skipped_count, 0);
+    assert!(import_res.gmail_oauth_client_imported);
+
+    let dst_accounts = dst_db.list_accounts().unwrap();
+    assert_eq!(dst_accounts.len(), 2);
+    let dst_163 = dst_db.get_account_by_email("work@163.com").unwrap().unwrap();
+    assert_eq!(
+        dst_vault.load_account_secret(&dst_163.id).unwrap().password.as_deref(),
+        Some("APP_PASS_163")
+    );
+    let dst_gmail = dst_db.get_account_by_email("alice@gmail.com").unwrap().unwrap();
+    assert_eq!(
+        dst_vault
+            .load_account_secret(&dst_gmail.id)
+            .unwrap()
+            .refresh_token
+            .as_deref(),
+        Some("1//refresh")
+    );
+    assert_eq!(
+        dst_vault.load_gmail_oauth_client().unwrap().unwrap().client_id,
+        "demo-client.apps.googleusercontent.com"
+    );
+    assert_eq!(
+        dst_db.load_app_settings().unwrap().default_send_account_id.as_deref(),
+        Some(dst_163.id.as_str())
+    );
+    assert!(!dst_db.list_folders(Some(&dst_163.id)).unwrap().is_empty());
+
+    // 4. Re-preview shows already_exists == true; skip keeps existing local password, overwrite updates it
+    dst_vault
+        .save_account_secret(
+            &dst_163.id,
+            &AccountSecret {
+                password: Some("LOCAL_NEW_PASS".to_string()),
+                access_token: None,
+                refresh_token: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+    let preview_again =
+        preview_accounts_migration(&dst_db, &exported.content, "migrate-pass-2026").unwrap();
+    assert!(preview_again.accounts.iter().all(|a| a.already_exists));
+
+    let skip_res = import_accounts_migration(
+        &dst_db,
+        &dst_vault,
+        None,
+        &AccountMigrationImportInput {
+            content: exported.content.clone(),
+            passphrase: "migrate-pass-2026".to_string(),
+            selected_emails: vec!["work@163.com".to_string()],
+            conflict_strategy: "skip".to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(skip_res.skipped_count, 1);
+    assert_eq!(
+        dst_vault.load_account_secret(&dst_163.id).unwrap().password.as_deref(),
+        Some("LOCAL_NEW_PASS")
+    );
+
+    let overwrite_res = import_accounts_migration(
+        &dst_db,
+        &dst_vault,
+        None,
+        &AccountMigrationImportInput {
+            content: exported.content,
+            passphrase: "migrate-pass-2026".to_string(),
+            selected_emails: vec!["work@163.com".to_string()],
+            conflict_strategy: "overwrite".to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(overwrite_res.updated_count, 1);
+    assert_eq!(
+        dst_vault.load_account_secret(&dst_163.id).unwrap().password.as_deref(),
+        Some("APP_PASS_163")
+    );
+
+    drop(src_db);
+    drop(dst_db);
+    let _ = std::fs::remove_dir_all(&dir_src);
+    let _ = std::fs::remove_dir_all(&dir_dst);
+}

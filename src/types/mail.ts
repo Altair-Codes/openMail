@@ -450,3 +450,74 @@ export interface OutboxDeliveryEventPayload {
   retryCount: number;
   error: string | null;
 }
+
+export type MigrationConflictStrategy = 'skip' | 'overwrite';
+
+export interface AccountMigrationExportInput {
+  accountIds: string[];
+  passphrase: string;
+  pin?: string | null;
+}
+
+export interface AccountMigrationExportResult {
+  fileName: string;
+  content: string;
+  exportedAt: number;
+  accountsCount: number;
+  includesGmailOAuthClient: boolean;
+  missingSecretEmails: string[];
+  message: string;
+}
+
+export interface AccountMigrationPreviewInput {
+  content: string;
+  passphrase: string;
+}
+
+export interface MigrationPreviewAccount {
+  id: string;
+  displayName: string;
+  email: string;
+  provider: MailProvider | string;
+  authType: AuthType | string;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  colorHex: string;
+  hasSecret: boolean;
+  alreadyExists: boolean;
+}
+
+export interface AccountMigrationPreview {
+  schemaVersion: number;
+  exportedAt: number;
+  accounts: MigrationPreviewAccount[];
+  hasGmailOAuthClient: boolean;
+  defaultSendAccountEmail: string | null;
+}
+
+export interface AccountMigrationImportInput {
+  content: string;
+  passphrase: string;
+  selectedEmails: string[];
+  conflictStrategy: MigrationConflictStrategy;
+}
+
+export interface AccountMigrationImportItemResult {
+  email: string;
+  displayName: string;
+  action: 'imported' | 'updated' | 'skipped' | string;
+  hasSecret: boolean;
+  note: string | null;
+}
+
+export interface AccountMigrationImportResult {
+  ok: boolean;
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  gmailOAuthClientImported: boolean;
+  items: AccountMigrationImportItemResult[];
+  message: string;
+}

@@ -1974,6 +1974,9 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
         }),
         true,
       );
+      await waitFor(() => {
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+      });
     } finally {
       getSettingsSpy.mockRestore();
       listSpy.mockRestore();
@@ -2122,6 +2125,123 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       pushSpy.mockRestore();
       pullSpy.mockRestore();
       clearSpy.mockRestore();
+    }
+  });
+
+  it('exports and imports encrypted account migration bundles in SettingsModal -> AccountMigrationModal', async () => {
+    await useMailStore.getState().setDemoMode(true);
+    const demoAccounts = useMailStore.getState().accounts;
+    expect(demoAccounts.length).toBeGreaterThan(1);
+
+    // Enable vault PIN to verify PIN enforcement during migration export
+    const updatedWithPin = await mailApi.vaultPinSet('246810', null, true);
+    useMailStore.setState({ settings: updatedWithPin });
+
+    const exportSpy = vi.spyOn(mailApi, 'accountsMigrationExport');
+    try {
+      render(<SettingsModal open initialAccount={null} initialTab="accounts" onClose={() => {}} />);
+
+      fireEvent.click(screen.getByRole('button', { name: '迁移账号（导出 / 导入）' }));
+      const migrationDialog = await screen.findByRole('dialog', { name: '账号离线迁移' });
+      expect(migrationDialog).toBeInTheDocument();
+
+      // Validation: short passphrase
+      fireEvent.change(within(migrationDialog).getByLabelText('设置迁移加密口令'), {
+        target: { value: '123' },
+      });
+      fireEvent.change(within(migrationDialog).getByLabelText('确认迁移加密口令'), {
+        target: { value: '123' },
+      });
+      fireEvent.click(within(migrationDialog).getByRole('button', { name: '导出加密迁移文件' }));
+      expect(within(migrationDialog).getByText('迁移文件加密口令至少需要 6 个字符')).toBeInTheDocument();
+
+      // Validation: mismatch passphrase
+      fireEvent.change(within(migrationDialog).getByLabelText('设置迁移加密口令'), {
+        target: { value: 'migrate-2026' },
+      });
+      fireEvent.change(within(migrationDialog).getByLabelText('确认迁移加密口令'), {
+        target: { value: 'different-pass' },
+      });
+      fireEvent.click(within(migrationDialog).getByRole('button', { name: '导出加密迁移文件' }));
+      expect(within(migrationDialog).getByText('两次输入的迁移加密口令不一致')).toBeInTheDocument();
+
+      // Validation: missing vault PIN when enabled
+      fireEvent.change(within(migrationDialog).getByLabelText('确认迁移加密口令'), {
+        target: { value: 'migrate-2026' },
+      });
+      fireEvent.click(within(migrationDialog).getByRole('button', { name: '导出加密迁移文件' }));
+      expect(
+        within(migrationDialog).getByText('本机已启用凭据查看安全锁，请输入解锁 PIN / 密码'),
+      ).toBeInTheDocument();
+
+      // Valid PIN + passphrase exports bundle
+      fireEvent.change(within(migrationDialog).getByLabelText('本机安全锁 PIN'), {
+        target: { value: '246810' },
+      });
+      fireEvent.click(within(migrationDialog).getByRole('button', { name: '导出加密迁移文件' }));
+
+      await waitFor(() => {
+        expect(exportSpy).toHaveBeenCalledTimes(1);
+        expect(within(migrationDialog).getByText(/已加密导出 \d+ 个账号及授权凭据/)).toBeInTheDocument();
+      });
+
+      const exportedResult = await exportSpy.mock.results[0].value;
+      expect(exportedResult.fileName).toMatch(/^openmail-accounts-\d{8}\.openmail\.json$/);
+
+      // Delete one account locally so import preview distinguishes new vs existing accounts
+      const targetDelete = demoAccounts[0];
+      await mailApi.accountDelete(targetDelete.id, true);
+      await useMailStore.getState().refreshData();
+      expect(useMailStore.getState().accounts.some((a) => a.email === targetDelete.email)).toBe(
+        false,
+      );
+
+      // Switch to Import tab
+      fireEvent.click(within(migrationDialog).getByRole('button', { name: '导入账号包' }));
+      const fileInput = within(migrationDialog).getByLabelText('选择账号迁移文件');
+      const file = new File([exportedResult.content], exportedResult.fileName, {
+        type: 'application/json',
+      });
+      Object.defineProperty(file, 'text', {
+        value: async () => exportedResult.content,
+      });
+      fireEvent.change(fileInput, { target: { files: [file] } });
+
+      await waitFor(() => {
+        expect(
+          within(migrationDialog).getByText(`已选择：${exportedResult.fileName}`),
+        ).toBeInTheDocument();
+      });
+
+      // Wrong passphrase fails preview
+      fireEvent.change(within(migrationDialog).getByLabelText('输入迁移解密口令'), {
+        target: { value: 'wrong-passphrase' },
+      });
+      fireEvent.click(within(migrationDialog).getByRole('button', { name: '解密并预览账号' }));
+      await waitFor(() => {
+        expect(within(migrationDialog).getByText('迁移口令错误，或迁移文件已损坏')).toBeInTheDocument();
+      });
+
+      // Correct passphrase shows preview with existing badges and imports missing account
+      fireEvent.change(within(migrationDialog).getByLabelText('输入迁移解密口令'), {
+        target: { value: 'migrate-2026' },
+      });
+      fireEvent.click(within(migrationDialog).getByRole('button', { name: '解密并预览账号' }));
+
+      await waitFor(() => {
+        expect(within(migrationDialog).getByText(new RegExp(targetDelete.email))).toBeInTheDocument();
+        expect(within(migrationDialog).getAllByText('本机已存在').length).toBeGreaterThanOrEqual(1);
+      });
+
+      fireEvent.click(within(migrationDialog).getByRole('button', { name: '确认导入选中账号' }));
+      await waitFor(() => {
+        expect(within(migrationDialog).getByText(/迁移导入完成：新增 1 个/)).toBeInTheDocument();
+        expect(useMailStore.getState().accounts.some((a) => a.email === targetDelete.email)).toBe(
+          true,
+        );
+      });
+    } finally {
+      exportSpy.mockRestore();
     }
   });
 });

@@ -534,3 +534,88 @@ pub struct OutboxDeliveryEventPayload {
     pub retry_count: i64,
     pub error: Option<String>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMigrationExportInput {
+    pub account_ids: Vec<String>,
+    pub passphrase: String,
+    pub pin: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMigrationExportResult {
+    pub file_name: String,
+    pub content: String,
+    pub exported_at: i64,
+    pub accounts_count: usize,
+    pub includes_gmail_oauth_client: bool,
+    pub missing_secret_emails: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMigrationPreviewInput {
+    pub content: String,
+    pub passphrase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationPreviewAccount {
+    pub id: String,
+    pub display_name: String,
+    pub email: String,
+    pub provider: String,
+    pub auth_type: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub color_hex: String,
+    pub has_secret: bool,
+    pub already_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMigrationPreview {
+    pub schema_version: u8,
+    pub exported_at: i64,
+    pub accounts: Vec<MigrationPreviewAccount>,
+    pub has_gmail_oauth_client: bool,
+    pub default_send_account_email: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMigrationImportInput {
+    pub content: String,
+    pub passphrase: String,
+    pub selected_emails: Vec<String>,
+    pub conflict_strategy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMigrationImportItemResult {
+    pub email: String,
+    pub display_name: String,
+    pub action: String,
+    pub has_secret: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMigrationImportResult {
+    pub ok: bool,
+    pub imported_count: usize,
+    pub updated_count: usize,
+    pub skipped_count: usize,
+    pub gmail_oauth_client_imported: bool,
+    pub items: Vec<AccountMigrationImportItemResult>,
+    pub message: String,
+}

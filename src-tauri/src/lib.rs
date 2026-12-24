@@ -23,8 +23,8 @@ use crate::db::Database;
 use crate::mail::imap_worker::SyncManager;
 use crate::mail::smtp_router::OutboxRouter;
 use crate::platform::window::{
-    apply_platform_window_style, attach_main_window_lifecycle, restore_and_show_main_window,
-    setup_tray,
+    apply_platform_window_style, attach_main_window_lifecycle, focus_main_window,
+    restore_and_show_main_window, setup_tray,
 };
 use crate::privacy::img_proxy::ImageProxyService;
 use crate::security::file_crypto::FileCrypto;
@@ -39,17 +39,18 @@ pub fn run() {
         )
         .try_init();
 
-    let vault: Arc<dyn VaultStore> = Arc::new(KeyringVault);
-    let master_key = vault
-        .get_or_create_master_key()
-        .expect("Failed to initialize OS Keyring / DPAPI master key");
-    let file_crypto =
-        FileCrypto::derive_from_master(&master_key).expect("Failed to derive file encryption subkey");
-
     // Pre-initialize shared TLS crypto provider
     let _ = crate::mail::proxy_dial::shared_tls_config();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        info!("Secondary openMail instance detected; focusing existing main window");
+        focus_main_window(app);
+    }));
+
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -66,7 +67,14 @@ pub fn run() {
                 );
             }
         })
-        .setup(move |app| {
+        .setup(|app| {
+            let vault: Arc<dyn VaultStore> = Arc::new(KeyringVault);
+            let master_key = vault
+                .get_or_create_master_key()
+                .map_err(|e| std::io::Error::other(format!("Failed to initialize OS Keyring / DPAPI master key: {e}")))?;
+            let file_crypto = FileCrypto::derive_from_master(&master_key)
+                .map_err(|e| std::io::Error::other(format!("Failed to derive file encryption subkey: {e}")))?;
+
             let app_data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&app_data_dir)?;
 

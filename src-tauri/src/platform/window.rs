@@ -153,6 +153,14 @@ pub fn restore_and_show_main_window(window: &WebviewWindow, db: &Database) {
     let _ = window.set_focus();
 }
 
+pub fn focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 pub fn setup_tray(app: &AppHandle, db: Database) -> AppResult<()> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示 openMail 主窗口", true, None::<&str>)
         .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -178,11 +186,7 @@ pub fn setup_tray(app: &AppHandle, db: Database) -> AppResult<()> {
     builder
         .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             "tray_show" => {
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
+                focus_main_window(app_handle);
             }
             "tray_compose" => {
                 let _ = open_compose_window(app_handle, &db, "new", None, None);
@@ -204,11 +208,7 @@ pub fn setup_tray(app: &AppHandle, db: Database) -> AppResult<()> {
             } = event
             {
                 let app_handle = tray.app_handle();
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
+                focus_main_window(app_handle);
             }
         })
         .build(app)

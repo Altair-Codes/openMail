@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -24,7 +24,11 @@ import {
 } from 'lucide-react';
 import { mailApi } from '../../services/mailApi';
 import { useMailStore } from '../../stores/useMailStore';
-import type { AiTranslateResult, AiTranslateTargetLang } from '../../types/mail';
+import type {
+  AiTranslateResult,
+  AiTranslateTargetLang,
+  TranslateEngine,
+} from '../../types/mail';
 import { openExternalUrl } from '../../utils/accountDiagnostics';
 import { prepareMailHtmlForIframe } from '../../utils/sanitizeMailHtml';
 
@@ -105,13 +109,70 @@ export function MessageReaderPane({
 
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
   const translationCacheRef = useRef<Map<string, AiTranslateResult>>(new Map());
+  const iframeCleanupRef = useRef<WeakMap<HTMLIFrameElement, () => void>>(new WeakMap());
   const [translateTargetLang, setTranslateTargetLang] = useState<AiTranslateTargetLang>('zh-CN');
+  const [translateEngine, setTranslateEngine] = useState<TranslateEngine>('direct');
   const [translationViewMode, setTranslationViewMode] = useState<'original' | 'translated' | 'bilingual'>('original');
   const [translation, setTranslation] = useState<AiTranslateResult | null>(null);
   const [translating, setTranslating] = useState(false);
   const [translateElapsedSec, setTranslateElapsedSec] = useState(0);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const [needAiSetup, setNeedAiSetup] = useState(false);
+
+  const attachIframeLinkInterceptor = useCallback(
+    (iframe: HTMLIFrameElement | null) => {
+      if (!iframe) return;
+      const prevCleanup = iframeCleanupRef.current.get(iframe);
+      if (prevCleanup) {
+        prevCleanup();
+        iframeCleanupRef.current.delete(iframe);
+      }
+
+      let doc: Document | null = null;
+      try {
+        doc = iframe.contentDocument;
+      } catch {
+        return;
+      }
+      if (!doc) return;
+
+      const handleLinkEvent = (ev: MouseEvent) => {
+        if (ev.type === 'auxclick' && ev.button !== 1) return;
+        // Avoid parent-realm `instanceof Element` / `instanceof Node`, which returns false for iframe targets
+        const rawTarget = ev.target as {
+          closest?: (selector: string) => Element | null;
+          parentElement?: { closest?: (selector: string) => Element | null } | null;
+        } | null;
+        const anchor = (
+          typeof rawTarget?.closest === 'function'
+            ? rawTarget.closest('a[href]')
+            : typeof rawTarget?.parentElement?.closest === 'function'
+              ? rawTarget.parentElement.closest('a[href]')
+              : null
+        ) as HTMLAnchorElement | null;
+        if (!anchor) return;
+        const rawHref = (anchor.getAttribute('href') ?? '').trim();
+        const href = rawHref.startsWith('//') ? `https:${rawHref}` : rawHref;
+        if (!/^https?:\/\/|^mailto:/i.test(href)) return;
+
+        ev.preventDefault();
+        ev.stopPropagation();
+        void openExternalUrl(href).catch((err) => {
+          showToast(
+            `打开外部链接失败：${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      };
+
+      doc.addEventListener('click', handleLinkEvent, true);
+      doc.addEventListener('auxclick', handleLinkEvent, true);
+      iframeCleanupRef.current.set(iframe, () => {
+        doc?.removeEventListener('click', handleLinkEvent, true);
+        doc?.removeEventListener('auxclick', handleLinkEvent, true);
+      });
+    },
+    [showToast],
+  );
 
   const activeAiProvider = useMemo(
     () =>
@@ -136,8 +197,9 @@ export function MessageReaderPane({
       selectedMessageDetail.bodyText || '',
     );
     setTranslateTargetLang(defaultLang);
+    setTranslateEngine('direct');
     setTranslation(
-      translationCacheRef.current.get(`${selectedMessageDetail.id}:${defaultLang}`) ?? null,
+      translationCacheRef.current.get(`${selectedMessageDetail.id}:direct:${defaultLang}`) ?? null,
     );
     setTranslationViewMode('original');
     setTranslateError(null);
@@ -156,18 +218,24 @@ export function MessageReaderPane({
     return () => window.clearInterval(timer);
   }, [translating]);
 
-  const runTranslate = async (lang: AiTranslateTargetLang, force = false) => {
+  const runTranslate = async (
+    lang: AiTranslateTargetLang,
+    force = false,
+    engine: TranslateEngine = translateEngine,
+  ) => {
     if (!selectedMessageDetail) return;
-    if (!activeAiProvider) {
+    if (engine === 'ai' && !activeAiProvider) {
       setNeedAiSetup(true);
       setTranslateError(null);
+      setTranslateEngine('ai');
       return;
     }
-    const cacheKey = `${selectedMessageDetail.id}:${lang}`;
+    const cacheKey = `${selectedMessageDetail.id}:${engine}:${lang}`;
     if (!force) {
       const cached = translationCacheRef.current.get(cacheKey);
       if (cached) {
         setTranslation(cached);
+        setTranslateEngine(engine);
         setTranslateTargetLang(lang);
         setTranslationViewMode('translated');
         setTranslateError(null);
@@ -177,15 +245,22 @@ export function MessageReaderPane({
     }
 
     setTranslating(true);
+    setTranslateEngine(engine);
     setTranslateError(null);
     setNeedAiSetup(false);
     setTranslateTargetLang(lang);
     try {
-      const res = await mailApi.aiTranslateMessage({
-        messageId: selectedMessageDetail.id,
-        targetLang: lang,
-        providerId: activeAiProvider.id,
-      });
+      const res =
+        engine === 'direct'
+          ? await mailApi.directTranslateMessage({
+              messageId: selectedMessageDetail.id,
+              targetLang: lang,
+            })
+          : await mailApi.aiTranslateMessage({
+              messageId: selectedMessageDetail.id,
+              targetLang: lang,
+              providerId: activeAiProvider?.id ?? null,
+            });
       translationCacheRef.current.set(cacheKey, res);
       setTranslation(res);
       setTranslationViewMode('translated');
@@ -207,7 +282,7 @@ export function MessageReaderPane({
       setTranslationViewMode('translated');
       return;
     }
-    void runTranslate(translateTargetLang, false);
+    void runTranslate(translateTargetLang, false, translateEngine);
   };
 
   const account = accounts.find((a) => a.id === selectedMessageDetail?.accountId);
@@ -609,10 +684,17 @@ export function MessageReaderPane({
             <div className="flex items-center gap-2 min-w-0">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span className="truncate">
-                尚未配置 AI 厂商 API Key（支持 DeepSeek、Kimi、智谱 GLM、MiniMax 等），配置后即可一键翻译邮件。
+                尚未配置 AI 厂商 API Key。切换「AI 精译」需先在设置配置厂商；也可以直接点击「使用免费直译」免配置翻译。
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void runTranslate(translateTargetLang, false, 'direct')}
+                className="px-2.5 py-1 rounded-lg border border-amber-500/35 hover:bg-amber-500/15 text-amber-900 dark:text-amber-100 font-medium cursor-pointer"
+              >
+                使用免费直译
+              </button>
               {onOpenAiSettings && (
                 <button
                   type="button"
@@ -655,9 +737,31 @@ export function MessageReaderPane({
             <div className="flex items-center gap-2 min-w-0">
               <Languages className="w-3.5 h-3.5 text-[#007aff] shrink-0" />
               <span className="text-[11px] font-medium truncate">
-                AI 翻译 · {translation.providerName}
+                {translation.providerName}
                 {translation.model ? ` (${translation.model})` : ''}
               </span>
+              <div className="inline-flex items-center rounded-lg bg-black/5 dark:bg-white/8 p-0.5 text-[10.5px] shrink-0">
+                {(
+                  [
+                    { id: 'direct', label: '快捷直译' },
+                    { id: 'ai', label: 'AI 精译' },
+                  ] as const
+                ).map((eng) => (
+                  <button
+                    key={eng.id}
+                    type="button"
+                    disabled={translating}
+                    onClick={() => void runTranslate(translateTargetLang, false, eng.id)}
+                    className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer disabled:opacity-50 ${
+                      translateEngine === eng.id
+                        ? 'bg-white dark:bg-zinc-800 text-[#007aff] dark:text-sky-300 shadow-2xs'
+                        : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {eng.label}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="flex items-center gap-1.5 flex-wrap">
               <div className="inline-flex items-center rounded-lg bg-black/5 dark:bg-white/8 p-0.5 text-[11px]">
@@ -762,8 +866,10 @@ export function MessageReaderPane({
                   正在翻译邮件...
                 </div>
                 <div className="text-[11px] text-zinc-600 dark:text-zinc-300">
-                  {activeAiProvider?.name ?? 'AI 模型'}
-                  {activeAiProvider?.model ? ` (${activeAiProvider.model})` : ''} · 目标：
+                  {translateEngine === 'direct'
+                    ? '微软 / Google 免费直译'
+                    : `${activeAiProvider?.name ?? 'AI 模型'}${activeAiProvider?.model ? ` (${activeAiProvider.model})` : ''}`}
+                  {' · '}目标：
                   {TARGET_LANG_OPTIONS.find((l) => l.id === translateTargetLang)?.label ?? '简体中文'}
                 </div>
                 <div className="text-[10.5px] text-zinc-400 dark:text-zinc-500 tabular-nums">
@@ -803,9 +909,11 @@ export function MessageReaderPane({
                 原文
               </div>
               <iframe
+                ref={attachIframeLinkInterceptor}
                 title={`mail-body-${selectedMessageDetail.id}`}
                 sandbox="allow-same-origin allow-popups"
                 srcDoc={sanitized.srcDoc}
+                onLoad={(e) => attachIframeLinkInterceptor(e.currentTarget)}
                 className="flex-1 w-full min-h-0 border-0 bg-transparent"
               />
             </div>
@@ -813,9 +921,11 @@ export function MessageReaderPane({
         ) : (
           <div className="flex-1 min-h-0 px-6 py-4 overflow-hidden">
             <iframe
+              ref={attachIframeLinkInterceptor}
               title={`mail-body-${selectedMessageDetail.id}`}
               sandbox="allow-same-origin allow-popups"
               srcDoc={sanitized.srcDoc}
+              onLoad={(e) => attachIframeLinkInterceptor(e.currentTarget)}
               className="w-full h-full border-0 bg-transparent"
             />
           </div>

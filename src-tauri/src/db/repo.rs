@@ -692,6 +692,30 @@ impl Database {
             }
         };
 
+        // Reconcile optimistic local sent placeholders (uid < 0) once the real IMAP UID arrives
+        if msg.uid > 0 && msg.folder_role == "sent" {
+            if let Some(msgid) = msg.message_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let placeholder_ids: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id FROM messages WHERE account_id = ?1 AND folder_role = 'sent' AND uid < 0 AND message_id = ?2",
+                    )?;
+                    let rows = stmt.query_map(params![msg.account_id, msgid], |r| r.get(0))?;
+                    let mut ids = Vec::new();
+                    for row in rows {
+                        ids.push(row?);
+                    }
+                    ids
+                };
+                for pid in placeholder_ids {
+                    let _ = tx.execute(
+                        "DELETE FROM messages_fts_cjk WHERE message_id = ?1",
+                        params![pid],
+                    );
+                    let _ = tx.execute("DELETE FROM messages WHERE id = ?1", params![pid]);
+                }
+            }
+        }
+
         tx.execute(
             "
             INSERT INTO messages (
@@ -1463,7 +1487,7 @@ impl Database {
             "
             SELECT id, account_id, to_json, COALESCE(cc_json, '[]'), subject, body_html, COALESCE(attachments_json, '[]'), in_reply_to, retry_count
             FROM outbox_queue
-            WHERE status IN ('pending', 'failed') AND retry_count < 8
+            WHERE status IN ('pending', 'failed') AND retry_count < 3
             ORDER BY created_at ASC
             ",
         )?;
@@ -1502,6 +1526,21 @@ impl Database {
             "UPDATE outbox_queue SET status = ?1, retry_count = ?2, last_error = ?3 WHERE id = ?4",
             params![status, retry_count, last_error, id],
         )?;
+        Ok(())
+    }
+
+    pub fn retry_outbox_item(&self, id: &str) -> AppResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE outbox_queue SET status = 'pending', retry_count = 0, last_error = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_outbox_item(&self, id: &str) -> AppResult<()> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM outbox_queue WHERE id = ?1", params![id])?;
         Ok(())
     }
 

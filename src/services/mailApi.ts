@@ -20,6 +20,7 @@ import type {
   AppSettings,
   AuthStatusEventPayload,
   BulkDeleteMessagesInput,
+  DirectTranslateInput,
   FolderRole,
   FolderSummary,
   HealthReport,
@@ -1054,6 +1055,29 @@ export const mailApi = {
     return invoke<OutboxItem[]>('outbox_list');
   },
 
+  async outboxRetry(id: string, demoMode: boolean): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      const target = sb.outbox.find((item) => item.id === id);
+      if (target) {
+        target.status = 'sent';
+        target.retryCount = 0;
+        target.lastError = null;
+      }
+      return;
+    }
+    return invoke<void>('outbox_retry', { id });
+  },
+
+  async outboxDelete(id: string, demoMode: boolean): Promise<void> {
+    const sb = pickSandbox(demoMode);
+    if (sb) {
+      sb.outbox = sb.outbox.filter((item) => item.id !== id);
+      return;
+    }
+    return invoke<void>('outbox_delete', { id });
+  },
+
   async windowOpenCompose(
     mode: 'new' | 'reply' | 'replyAll' | 'forward',
     replyToId: string | null,
@@ -1151,6 +1175,13 @@ export const mailApi = {
       throw new Error('请在桌面客户端中使用 AI 功能');
     }
     return invoke<AiComposeDraft>('ai_compose_draft', { payload });
+  },
+
+  async directTranslateMessage(payload: DirectTranslateInput): Promise<AiTranslateResult> {
+    if (!isTauriEnvironment()) {
+      throw new Error('请在桌面客户端中使用免费直译功能');
+    }
+    return invoke<AiTranslateResult>('message_translate_direct', { payload });
   },
 
   async aiTranslateMessage(payload: AiTranslateInput): Promise<AiTranslateResult> {

@@ -12,7 +12,7 @@ use crate::db::repo::{NewAttachmentRecord, NewMessageRecord};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::mail::classifier::classify_message;
-use crate::mail::diagnostics::diagnose_health_error;
+use crate::mail::diagnostics::{diagnose_health_error, diagnose_smtp_health_error};
 use crate::mail::presets::map_imap_folder_role;
 use crate::mail::proxy_dial::{
     connect_tcp_with_proxy, connect_tls_with_proxy, normalize_app_password, MailStream,
@@ -225,7 +225,7 @@ pub async fn test_account_health(
     let mut imap_ok = false;
     let mut imap_id_sent = false;
     let mut folders_detected = Vec::new();
-    let mut errors = Vec::new();
+    let mut imap_error: Option<String> = None;
 
     match open_imap_session(account, vault).await {
         Ok((mut session, id_sent)) => {
@@ -240,13 +240,13 @@ pub async fn test_account_health(
                             .map(|n| n.name().to_string())
                             .collect();
                     }
-                    Err(e) => errors.push(format!("IMAP LIST 解析失败: {e}")),
+                    Err(e) => imap_error = Some(format!("IMAP LIST 解析失败: {e}")),
                 },
-                Err(e) => errors.push(format!("IMAP LIST 命令失败: {e}")),
+                Err(e) => imap_error = Some(format!("IMAP LIST 命令失败: {e}")),
             }
             let _ = session.logout().await;
         }
-        Err(e) => errors.push(format!("IMAP: {e}")),
+        Err(e) => imap_error = Some(format!("IMAP: {e}")),
     }
     let imap_latency_ms = if imap_ok {
         Some(t_imap.elapsed().as_millis() as u64)
@@ -257,13 +257,25 @@ pub async fn test_account_health(
     let t_smtp = Instant::now();
     let smtp_res = crate::mail::smtp_router::probe_smtp_auth(account, vault).await;
     let smtp_ok = smtp_res.is_ok();
+    let mut smtp_error: Option<String> = None;
     let smtp_latency_ms = if smtp_ok {
         Some(t_smtp.elapsed().as_millis() as u64)
     } else {
         if let Err(e) = smtp_res {
-            errors.push(format!("SMTP: {e}"));
+            smtp_error = Some(e.to_string());
         }
         None
+    };
+
+    let error_message = match (imap_error, smtp_error) {
+        (None, None) => None,
+        (None, Some(se)) => Some(diagnose_smtp_health_error(account, &se)),
+        (Some(ie), None) => Some(diagnose_health_error(account, &ie)),
+        (Some(ie), Some(se)) => Some(format!(
+            "{} | {}",
+            diagnose_health_error(account, &ie),
+            diagnose_smtp_health_error(account, &se)
+        )),
     };
 
     HealthReport {
@@ -275,12 +287,7 @@ pub async fn test_account_health(
         smtp_latency_ms,
         imap_id_sent,
         folders_detected,
-        error_message: if errors.is_empty() {
-            None
-        } else {
-            let joined = errors.join(" | ");
-            Some(diagnose_health_error(account, &joined))
-        },
+        error_message,
     }
 }
 

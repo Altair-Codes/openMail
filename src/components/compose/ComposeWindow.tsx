@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
+  AlertCircle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -21,6 +22,7 @@ import type {
   AiComposeTone,
   AppSettings,
   ComposeAttachmentInput,
+  OutboxDeliveryEventPayload,
   SavedContact,
 } from '../../types/mail';
 import {
@@ -130,6 +132,7 @@ export function ComposeWindow() {
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [enterToConfirmSend, setEnterToConfirmSend] = useState<boolean>(loadEnterConfirmSend);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [statusTone, setStatusTone] = useState<'info' | 'ok' | 'err'>('ok');
   const sendingRef = useRef(false);
   const senderOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -426,15 +429,18 @@ export function ComposeWindow() {
     setCcDraft('');
 
     if (to.length === 0) {
+      setStatusTone('err');
       setStatusBanner('请填写至少一个有效的收件人邮箱地址');
       return;
     }
     const invalidAddr = [...to, ...cc].find((addr) => !EMAIL_ADDRESS_RE.test(addr));
     if (invalidAddr) {
+      setStatusTone('err');
       setStatusBanner(`收件人邮箱格式无效：${invalidAddr}`);
       return;
     }
     setStatusBanner(null);
+    setStatusTone('info');
     setConfirmSendOpen(true);
   }, [ccDraft, ccRecipients, selectedAccount, settings, toDraft, toRecipients]);
 
@@ -444,12 +450,14 @@ export function ComposeWindow() {
     const cc = dedupeAddresses([...ccRecipients, ...splitAddressTokens(ccDraft)]);
     if (to.length === 0) {
       setConfirmSendOpen(false);
+      setStatusTone('err');
       setStatusBanner('请填写至少一个有效的收件人邮箱地址');
       return;
     }
     const invalidAddr = [...to, ...cc].find((addr) => !EMAIL_ADDRESS_RE.test(addr));
     if (invalidAddr) {
       setConfirmSendOpen(false);
+      setStatusTone('err');
       setStatusBanner(`收件人邮箱格式无效：${invalidAddr}`);
       return;
     }
@@ -457,14 +465,50 @@ export function ComposeWindow() {
     sendingRef.current = true;
     setConfirmSendOpen(false);
     setSending(true);
+    setStatusTone('info');
+    setStatusBanner('正在连接发件服务器投递...');
+
+    let unlistenDelivery: (() => void) | undefined;
+    const deliveryHolder: { resolve: (p: OutboxDeliveryEventPayload | null) => void } = {
+      resolve: () => {},
+    };
+    let bufferedOutboxId: string | null = null;
+    const bufferedEvents: OutboxDeliveryEventPayload[] = [];
+    const deliveryPromise = new Promise<OutboxDeliveryEventPayload | null>((resolve) => {
+      let settled = false;
+      const done = (val: OutboxDeliveryEventPayload | null) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+      deliveryHolder.resolve = done;
+      window.setTimeout(() => done(null), 3500);
+    });
+
     try {
+      if (isTauriEnvironment()) {
+        unlistenDelivery = await listen<OutboxDeliveryEventPayload>(
+          'outbox:delivery_result',
+          (ev) => {
+            if (!bufferedOutboxId) {
+              bufferedEvents.push(ev.payload);
+              return;
+            }
+            if (ev.payload.outboxId === bufferedOutboxId) {
+              deliveryHolder.resolve(ev.payload);
+            }
+          },
+        );
+      }
+
       const bodyHtml = `<div style="font-family:-apple-system,sans-serif;line-height:1.65;">${escapeHtml(body).replace(/\n/g, '<br/>')}${
         signature.trim()
           ? `<div style="margin-top:20px;padding-top:12px;border-top:1px solid #e2e8f0;color:#64748b;font-size:13px;">${escapeHtml(signature).replace(/\n/g, '<br/>')}</div>`
           : ''
       }${quotedHtml}</div>`;
 
-      await mailApi.outboxEnqueue(
+      const enqueuedId = await mailApi.outboxEnqueue(
         {
           accountId: selectedAccount.id,
           to,
@@ -476,6 +520,7 @@ export function ComposeWindow() {
         },
         settings.demoMode,
       );
+      bufferedOutboxId = enqueuedId;
 
       // Refresh contacts cache so newly sent external recipients are available immediately
       const refreshedContacts = await mailApi
@@ -485,18 +530,44 @@ export function ComposeWindow() {
         setSavedContacts(refreshedContacts);
       }
 
-      setStatusBanner('已加入异步发信队列并投递完成');
+      if (!isTauriEnvironment()) {
+        setStatusTone('ok');
+        setStatusBanner('邮件已发送成功！');
+        setTimeout(() => window.close(), 650);
+        return;
+      }
+
+      const matchedBuffered = bufferedEvents.find((ev) => ev.outboxId === enqueuedId);
+      const result = matchedBuffered ?? (await deliveryPromise);
+
+      if (result?.status === 'failed') {
+        setStatusTone('err');
+        setStatusBanner(
+          `发送失败：${result.error ?? '网络异常'}（已保留在主窗口「发件箱」，切换代理节点或发件账号后可重试）`,
+        );
+        sendingRef.current = false;
+        setSending(false);
+        return;
+      }
+
+      if (result?.status === 'sent') {
+        setStatusTone('ok');
+        setStatusBanner('邮件已发送成功！');
+      } else {
+        setStatusTone('info');
+        setStatusBanner('已加入「发件箱」继续后台投递，可在主窗口左侧「发件箱」查看进度');
+      }
+
       setTimeout(() => {
-        if (isTauriEnvironment()) {
-          void getCurrentWindow().close();
-        } else {
-          window.close();
-        }
+        void getCurrentWindow().close();
       }, 650);
     } catch (err) {
+      setStatusTone('err');
       setStatusBanner(err instanceof Error ? err.message : String(err));
       sendingRef.current = false;
       setSending(false);
+    } finally {
+      unlistenDelivery?.();
     }
   }, [
     attachments,
@@ -1042,9 +1113,24 @@ export function ComposeWindow() {
 
       {/* Status Toast */}
       {statusBanner && (
-        <div className="px-4 py-2 border-t border-black/8 dark:border-white/10 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
-          <span>{statusBanner}</span>
+        <div
+          data-testid="compose-status-banner"
+          className={`px-4 py-2 border-t border-black/8 dark:border-white/10 text-xs flex items-center gap-2 ${
+            statusTone === 'err'
+              ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+              : statusTone === 'info'
+                ? 'bg-[#007aff]/10 text-[#007aff] dark:text-sky-300'
+                : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+          }`}
+        >
+          {statusTone === 'err' ? (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          ) : statusTone === 'info' ? (
+            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          )}
+          <span className="break-words">{statusBanner}</span>
         </div>
       )}
 

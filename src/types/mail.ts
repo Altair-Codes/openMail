@@ -335,6 +335,13 @@ export interface AiComposeDraft {
 
 export type AiTranslateTargetLang = 'zh-CN' | 'en' | 'ja' | 'ko';
 
+export type TranslateEngine = 'direct' | 'ai';
+
+export interface DirectTranslateInput {
+  messageId: string;
+  targetLang: AiTranslateTargetLang;
+}
+
 export interface AiTranslateInput {
   messageId: string;
   targetLang: AiTranslateTargetLang;

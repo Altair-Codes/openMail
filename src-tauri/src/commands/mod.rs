@@ -29,7 +29,8 @@ use crate::models::{
     AccountMigrationImportResult, AccountMigrationPreview, AccountMigrationPreviewInput,
     AccountSummary, AiComposeDraft, AiComposeInput, AiDigestInput, AiDigestReport,
     AiProviderConfig, AiTestResult, AiTranslateInput, AiTranslateResult, AppPasswordAccountInput,
-    AppSettings, BulkDeleteMessagesInput, FolderSummary, HealthReport, MarkAllReadInput,
+    AppSettings, BulkDeleteMessagesInput, DirectTranslateInput, FolderSummary, HealthReport,
+    MarkAllReadInput,
     MessageDetail, MessageListQuery, MessageSummary, OutboxItem, PagedMessages,
     RemoteSyncActionResult, RemoteSyncConfig, RemoteSyncTestResult, SavedAiDigest, SavedContact,
     SaveAiProviderInput, SaveRemoteSyncInput, SendEmailInput, UpdateAccountInput,
@@ -877,6 +878,18 @@ pub async fn outbox_list(state: State<'_, AppState>) -> AppResult<Vec<OutboxItem
 }
 
 #[tauri::command]
+pub async fn outbox_retry(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.db.retry_outbox_item(id.trim())?;
+    state.outbox_router.notify_new_outbox();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn outbox_delete(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.db.delete_outbox_item(id.trim())
+}
+
+#[tauri::command]
 pub async fn window_open_compose(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -925,14 +938,14 @@ pub async fn app_prepare_relaunch() -> AppResult<()> {
 pub async fn app_open_external_url(app: AppHandle, url: String) -> AppResult<()> {
     let parsed = url::Url::parse(url.trim())
         .map_err(|e| AppError::InvalidInput(format!("链接地址无效: {e}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
+    if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
         return Err(AppError::InvalidInput(
-            "仅允许在浏览器中打开 http/https 链接".to_string(),
+            "仅允许打开 http / https / mailto 链接".to_string(),
         ));
     }
     app.opener()
         .open_url(parsed.as_str(), None::<&str>)
-        .map_err(|e| AppError::Internal(format!("调起系统浏览器失败: {e}")))
+        .map_err(|e| AppError::Internal(format!("调起系统默认程序失败: {e}")))
 }
 
 #[tauri::command]
@@ -1247,6 +1260,31 @@ pub async fn ai_compose_draft(
     };
 
     generate_ai_compose(provider, api_key.as_str(), &payload, reply_context.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn message_translate_direct(
+    state: State<'_, AppState>,
+    payload: DirectTranslateInput,
+) -> AppResult<AiTranslateResult> {
+    let detail = state
+        .db
+        .get_message_detail(&payload.message_id, Some(&state.file_crypto))?;
+    let proxy_url = state
+        .db
+        .get_account(&detail.account_id)
+        .ok()
+        .and_then(|acc| acc.proxy_url);
+
+    crate::translate::translate_message_direct(
+        &detail.id,
+        &detail.subject,
+        &detail.body_text,
+        &detail.body_html,
+        &payload.target_lang,
+        proxy_url.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]

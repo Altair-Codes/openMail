@@ -1,8 +1,10 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
 use lettre::{Address, Message};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -10,21 +12,29 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::auth::oauth_gmail::ensure_valid_access_token;
-use crate::db::repo::PendingOutboxRow;
+use crate::db::repo::{NewMessageRecord, PendingOutboxRow};
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::mail::imap_client::open_imap_session;
 use crate::mail::proxy_dial::{
-    connect_tcp_with_proxy, connect_tls_with_proxy, normalize_app_password, shared_tls_config,
+    build_reqwest_client, connect_tcp_with_proxy, connect_tls_with_proxy, normalize_app_password,
+    shared_tls_config,
 };
-use crate::models::{AccountSummary, OutboxDeliveryEventPayload};
+use crate::models::{
+    AccountSummary, EmailParticipant, NewMessagesEventPayload, OutboxDeliveryEventPayload,
+};
+use crate::security::file_crypto::FileCrypto;
 use crate::security::vault::VaultStore;
+
+const MAX_OUTBOX_RETRIES: i64 = 3;
 
 #[derive(Clone)]
 pub struct OutboxRouter {
     db: Database,
     vault: Arc<dyn VaultStore>,
     app_handle: Option<AppHandle>,
+    file_crypto: Option<FileCrypto>,
+    bodies_dir: Option<PathBuf>,
     wake_tx: mpsc::UnboundedSender<()>,
 }
 
@@ -34,11 +44,23 @@ impl OutboxRouter {
         vault: Arc<dyn VaultStore>,
         app_handle: Option<AppHandle>,
     ) -> Self {
+        Self::spawn_with_cache(db, vault, app_handle, None, None)
+    }
+
+    pub fn spawn_with_cache(
+        db: Database,
+        vault: Arc<dyn VaultStore>,
+        app_handle: Option<AppHandle>,
+        file_crypto: Option<FileCrypto>,
+        bodies_dir: Option<PathBuf>,
+    ) -> Self {
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<()>();
         let router = Self {
             db: db.clone(),
             vault: vault.clone(),
             app_handle: app_handle.clone(),
+            file_crypto,
+            bodies_dir,
             wake_tx,
         };
 
@@ -98,20 +120,26 @@ impl OutboxRouter {
                         .db
                         .update_outbox_status(&item.id, "sent", item.retry_count, None);
                     self.emit_result(&item, "sent", item.retry_count, None);
+                    if let Some(app) = &self.app_handle {
+                        let _ = app.emit(
+                            "mail:new_messages",
+                            NewMessagesEventPayload {
+                                account_id: item.account_id.clone(),
+                                folder_role: "sent".to_string(),
+                                added_count: 1,
+                            },
+                        );
+                    }
                 }
                 Err(err) => {
-                    let is_network = matches!(err, AppError::Network(_));
                     let is_invalid = matches!(err, AppError::InvalidInput(_));
                     let next_retry = if is_invalid {
-                        // Stop retrying permanent malformed address/input errors
-                        8
-                    } else if is_network {
-                        item.retry_count
+                        MAX_OUTBOX_RETRIES
                     } else {
                         item.retry_count + 1
                     };
                     let err_str = err.to_string();
-                    warn!("Outbox {} delivery failed (try {}): {}", item.id, next_retry, err_str);
+                    warn!("Outbox {} delivery failed (try {}/{}): {}", item.id, next_retry, MAX_OUTBOX_RETRIES, err_str);
                     let _ = self
                         .db
                         .update_outbox_status(&item.id, "failed", next_retry, Some(&err_str));
@@ -125,21 +153,112 @@ impl OutboxRouter {
         let account = self.db.get_account(&item.account_id)?;
         let (email_msg, raw_rfc822, msg_id_header) = build_mime_message(&account, item)?;
 
-        let mut conn = connect_and_auth_smtp(&account, &self.vault).await?;
-        conn.send(email_msg.envelope(), &raw_rfc822)
-            .await
-            .map_err(|e| AppError::MailProtocol(format!("SMTP 发信失败: {e}")))?;
-        let _ = conn.quit().await;
-
-        if account.auto_append_sent {
-            if let Err(err) =
-                ensure_sent_appended(&account, &self.vault, &self.db, &raw_rfc822, msg_id_header.as_deref()).await
+        let mut sent_via_api = false;
+        match connect_and_auth_smtp(&account, &self.vault).await {
+            Ok(mut conn) => {
+                conn.send(email_msg.envelope(), &raw_rfc822)
+                    .await
+                    .map_err(|e| AppError::MailProtocol(format!("SMTP 发信失败: {e}")))?;
+                let _ = conn.quit().await;
+            }
+            Err(smtp_err)
+                if account.provider.eq_ignore_ascii_case("gmail")
+                    && account.auth_type.eq_ignore_ascii_case("oauth2") =>
             {
-                warn!("auto_append_sent fallback warning for {}: {}", account.email, err);
+                warn!(
+                    "Gmail SMTP failed for {}, falling back to HTTPS 443 Gmail API: {}",
+                    account.email, smtp_err
+                );
+                send_via_gmail_https_api(&account, &self.vault, &raw_rfc822).await?;
+                sent_via_api = true;
+            }
+            Err(smtp_err) => return Err(smtp_err),
+        }
+
+        // Persist an optimistic local copy in "sent" immediately so users see it without waiting for IMAP sync
+        self.record_local_sent_copy(&account, item, msg_id_header.as_deref());
+
+        if account.auto_append_sent && !sent_via_api {
+            if let Err(err) = ensure_sent_appended(
+                &account,
+                &self.vault,
+                &self.db,
+                &raw_rfc822,
+                msg_id_header.as_deref(),
+            )
+            .await
+            {
+                warn!(
+                    "auto_append_sent fallback warning for {}: {}",
+                    account.email, err
+                );
             }
         }
 
         Ok(())
+    }
+
+    fn record_local_sent_copy(
+        &self,
+        account: &AccountSummary,
+        item: &PendingOutboxRow,
+        msg_id_header: Option<&str>,
+    ) {
+        let now_ts = chrono::Utc::now().timestamp();
+        let temp_uid = -(chrono::Utc::now().timestamp_millis().abs().max(1));
+        let local_id = format!("sent-local-{}", item.id);
+        let body_html_path = match (&self.file_crypto, &self.bodies_dir) {
+            (Some(crypto), Some(dir)) => {
+                let path = dir.join(format!("{local_id}.enc"));
+                match crypto.write_encrypted_file(&path, item.body_html.as_bytes()) {
+                    Ok(()) => Some(path.to_string_lossy().to_string()),
+                    Err(err) => {
+                        warn!("加密写入本地已发送正文缓存失败: {err}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let plain = strip_html(&item.body_html);
+        let snippet: String = plain.chars().take(120).collect();
+        let recipients: Vec<EmailParticipant> = item
+            .to
+            .iter()
+            .chain(item.cc.iter())
+            .map(|e| EmailParticipant {
+                name: None,
+                email: e.trim().to_string(),
+            })
+            .collect();
+
+        let rec = NewMessageRecord {
+            id: local_id,
+            account_id: account.id.clone(),
+            folder_role: "sent".to_string(),
+            uid: temp_uid,
+            message_id: msg_id_header.map(|s| s.to_string()),
+            thread_id: item.in_reply_to.clone(),
+            category: "primary".to_string(),
+            sender_name: if account.display_name.trim().is_empty() {
+                None
+            } else {
+                Some(account.display_name.clone())
+            },
+            sender_email: account.email.clone(),
+            recipients,
+            subject: item.subject.clone(),
+            snippet,
+            body_text: plain,
+            body_html_path,
+            received_at: now_ts,
+            is_unread: false,
+            is_flagged: false,
+            attachments: Vec::new(),
+        };
+        if let Err(err) = self.db.upsert_message(&rec) {
+            warn!("写入本地已发送占位邮件失败: {err}");
+        }
     }
 }
 
@@ -385,10 +504,73 @@ async fn connect_and_auth_smtp(
     Ok(conn)
 }
 
-pub async fn probe_smtp_auth(account: &AccountSummary, vault: &Arc<dyn VaultStore>) -> AppResult<()> {
-    let mut conn = connect_and_auth_smtp(account, vault).await?;
-    let _ = conn.quit().await;
+async fn send_via_gmail_https_api(
+    account: &AccountSummary,
+    vault: &Arc<dyn VaultStore>,
+    raw_rfc822: &[u8],
+) -> AppResult<()> {
+    let (access_token, _) =
+        ensure_valid_access_token(vault, &account.id, account.proxy_url.as_deref()).await?;
+    let client = build_reqwest_client(account.proxy_url.as_deref(), 25)?;
+    let encoded_raw = URL_SAFE_NO_PAD.encode(raw_rfc822);
+    let body = serde_json::json!({ "raw": encoded_raw });
+    let resp = client
+        .post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send")
+        .bearer_auth(access_token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("Gmail API (HTTPS 443) 发信请求失败: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(AppError::MailProtocol(format!(
+            "Gmail API 发信失败 (HTTP {}): {}",
+            status.as_u16(),
+            text.chars().take(240).collect::<String>()
+        )));
+    }
     Ok(())
+}
+
+async fn probe_gmail_https_api(
+    account: &AccountSummary,
+    vault: &Arc<dyn VaultStore>,
+) -> AppResult<()> {
+    let (access_token, _) =
+        ensure_valid_access_token(vault, &account.id, account.proxy_url.as_deref()).await?;
+    let client = build_reqwest_client(account.proxy_url.as_deref(), 15)?;
+    let resp = client
+        .get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| AppError::Network(format!("Gmail API (HTTPS 443) 探活失败: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        return Err(AppError::MailProtocol(format!(
+            "Gmail API 探活返回异常 HTTP {status}"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn probe_smtp_auth(account: &AccountSummary, vault: &Arc<dyn VaultStore>) -> AppResult<()> {
+    match connect_and_auth_smtp(account, vault).await {
+        Ok(mut conn) => {
+            let _ = conn.quit().await;
+            Ok(())
+        }
+        Err(smtp_err)
+            if account.provider.eq_ignore_ascii_case("gmail")
+                && account.auth_type.eq_ignore_ascii_case("oauth2") =>
+        {
+            probe_gmail_https_api(account, vault)
+                .await
+                .map_err(|_| smtp_err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// When `auto_append_sent = true` (e.g. 163 / QQ), checks if the sent folder

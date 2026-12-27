@@ -10,6 +10,7 @@ pub mod platform;
 pub mod privacy;
 pub mod remote_sync;
 pub mod security;
+pub mod translate;
 
 #[cfg(test)]
 mod integration_tests;
@@ -93,10 +94,12 @@ pub fn run() {
             app.manage(img_proxy);
 
             let app_handle = app.handle().clone();
-            let outbox_router = OutboxRouter::spawn(
+            let outbox_router = OutboxRouter::spawn_with_cache(
                 db.clone(),
                 vault.clone(),
                 Some(app_handle.clone()),
+                Some(file_crypto.clone()),
+                Some(bodies_dir.clone()),
             );
 
             let sync_manager = SyncManager::new(
@@ -177,6 +180,8 @@ pub fn run() {
             commands::attachment_download,
             commands::outbox_enqueue,
             commands::outbox_list,
+            commands::outbox_retry,
+            commands::outbox_delete,
             commands::contacts_list,
             commands::contacts_delete,
             commands::remote_sync_save,
@@ -197,6 +202,7 @@ pub fn run() {
             commands::ai_digests_list,
             commands::ai_digest_delete,
             commands::ai_compose_draft,
+            commands::message_translate_direct,
             commands::ai_translate_message,
             commands::accounts_migration_export,
             commands::accounts_migration_preview,

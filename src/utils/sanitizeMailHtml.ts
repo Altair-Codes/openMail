@@ -156,10 +156,12 @@ export function prepareMailHtmlForIframe(options: {
 
   // Ensure external links open safely without navigating parent frame
   doc.querySelectorAll('a[href]').forEach((anchor) => {
-    const href = anchor.getAttribute('href') ?? '';
+    const rawHref = (anchor.getAttribute('href') ?? '').trim();
+    const href = rawHref.startsWith('//') ? `https:${rawHref}` : rawHref;
     if (!/^https?:\/\/|^mailto:/i.test(href)) {
       anchor.removeAttribute('href');
     } else {
+      anchor.setAttribute('href', href);
       anchor.setAttribute('target', '_blank');
       anchor.setAttribute('rel', 'noopener noreferrer');
     }
@@ -226,8 +228,8 @@ export function prepareMailHtmlForIframe(options: {
   const csp = `default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrcCsp};`;
 
   const themeCss = darkMode
-    ? `html, body { background: #09090b; color: #e4e4e7; } a { color: #60a5fa; } blockquote { color: #a1a1aa; border-color: #3f3f46 !important; } code { background: rgba(255,255,255,0.08); padding: 1px 4px; border-radius: 4px; } table td, table th { border-color: #3f3f46 !important; background: rgba(255,255,255,0.03) !important; color: #e4e4e7 !important; }`
-    : `html, body { background: transparent; color: #1f2937; } a { color: #2563eb; }`;
+    ? `html, body { background: #09090b; color: #e4e4e7; } a { color: #60a5fa; cursor: pointer; } blockquote { color: #a1a1aa; border-color: #3f3f46 !important; } code { background: rgba(255,255,255,0.08); padding: 1px 4px; border-radius: 4px; } table td, table th { border-color: #3f3f46 !important; background: rgba(255,255,255,0.03) !important; color: #e4e4e7 !important; }`
+    : `html, body { background: transparent; color: #1f2937; } a { color: #2563eb; cursor: pointer; }`;
 
   const srcDoc = `<!doctype html>
 <html>

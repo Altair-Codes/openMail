@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { TitleBar } from './components/layout/TitleBar';
 import { AiDigestWorkspace } from './components/digest/AiDigestWorkspace';
 import { MessageListPane } from './components/list/MessageListPane';
+import { OutboxWorkspace } from './components/outbox/OutboxWorkspace';
 import { AccountWizardModal } from './components/modals/AccountWizardModal';
 import { AiDigestModal } from './components/modals/AiDigestModal';
 import { SettingsModal } from './components/modals/SettingsModal';
@@ -22,6 +23,7 @@ export default function App() {
     toast,
     init,
     selectMessage,
+    selectScope,
     setActiveView,
     setPaneWidths,
     syncNow,
@@ -231,6 +233,11 @@ export default function App() {
               setSettingsAutoTest(false);
               setSettingsOpen(true);
             }}
+          />
+        ) : activeView === 'outbox' ? (
+          <OutboxWorkspace
+            onOpenSentView={() => void selectScope(null, 'sent')}
+            onOpenAccountSettings={(acc) => openAccountSettings(acc)}
           />
         ) : (
           <div className="flex-1 min-h-0 flex overflow-hidden">

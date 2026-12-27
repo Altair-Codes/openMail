@@ -18,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   Send,
+  SendHorizontal,
   Settings,
   ShieldAlert,
   SlidersHorizontal,
@@ -176,6 +177,7 @@ export function AccountSidebar({
     flaggedOnly,
     aiDigestHistory,
     aiDigestJob,
+    outboxItems,
     selectScope,
     setActiveView,
     reorderAccounts,
@@ -429,6 +431,41 @@ export function AccountSidebar({
                 <span className="truncate">所有已发送</span>
               </span>
             </button>
+
+            {(() => {
+              const failedOutbox = outboxItems.filter((item) => item.status === 'failed').length;
+              const pendingOutbox = outboxItems.filter(
+                (item) => item.status === 'pending' || item.status === 'sending',
+              ).length;
+              const attentionCount = failedOutbox + pendingOutbox;
+              const isOutboxActive = activeView === 'outbox';
+              return (
+                <button
+                  type="button"
+                  onClick={() => setActiveView('outbox')}
+                  className={navItemClass(isOutboxActive)}
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    <SendHorizontal className="w-4 h-4 shrink-0" />
+                    <span className="truncate">发件箱</span>
+                  </span>
+                  {attentionCount > 0 && (
+                    <span
+                      data-testid="sidebar-outbox-badge"
+                      className={`px-1.5 py-0.2 rounded-full text-[11px] font-medium ${
+                        isOutboxActive
+                          ? 'bg-white/25 text-white'
+                          : failedOutbox > 0
+                            ? 'bg-rose-500 text-white'
+                            : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      {attentionCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
 
             <button
               type="button"

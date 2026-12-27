@@ -390,6 +390,13 @@ pub struct AiComposeDraft {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DirectTranslateInput {
+    pub message_id: String,
+    pub target_lang: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AiTranslateInput {
     pub message_id: String,
     pub target_lang: String,

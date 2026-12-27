@@ -25,6 +25,7 @@ import type {
   MessageCategory,
   MessageDetail,
   MessageSummary,
+  OutboxItem,
   SavedAiDigest,
 } from '../types/mail';
 
@@ -51,7 +52,7 @@ interface MailState {
   selectedAccountId: string | null;
   selectedFolderRole: FolderRole;
   selectedCategory: CategoryFilter;
-  activeView: 'mail' | 'ai_digest';
+  activeView: 'mail' | 'ai_digest' | 'outbox';
   unreadOnly: boolean;
   flaggedOnly: boolean;
   searchKeyword: string;
@@ -75,6 +76,7 @@ interface MailState {
   aiDigestJob: AiDigestJobState | null;
   aiDigestLastReport: AiDigestReport | null;
   aiDigestLastError: string | null;
+  outboxItems: OutboxItem[];
   toast: string | null;
 
   init: () => Promise<void>;
@@ -109,7 +111,10 @@ interface MailState {
   setUpdateProxyUrl: (url: string) => void;
   checkForUpdate: (opts?: { silent?: boolean; proxy?: string | null }) => Promise<void>;
   installAvailableUpdate: () => Promise<void>;
-  setActiveView: (view: 'mail' | 'ai_digest') => void;
+  setActiveView: (view: 'mail' | 'ai_digest' | 'outbox') => void;
+  loadOutbox: () => Promise<void>;
+  retryOutboxItem: (id: string) => Promise<void>;
+  deleteOutboxItem: (id: string) => Promise<void>;
   loadAiDigests: () => Promise<void>;
   selectSavedDigest: (id: string | null) => void;
   deleteSavedDigest: (id: string) => Promise<void>;
@@ -207,6 +212,7 @@ export const useMailStore = create<MailState>((set, get) => ({
   aiDigestJob: null,
   aiDigestLastReport: null,
   aiDigestLastError: null,
+  outboxItems: [],
   toast: null,
 
   showToast: (msg: string, durationMs = 3500) => {
@@ -230,7 +236,10 @@ export const useMailStore = create<MailState>((set, get) => ({
     applyThemeClass(settings.theme);
     const accounts = await mailApi.accountsList(settings.demoMode);
     const folders = await mailApi.foldersList(settings.demoMode, null);
-    const aiDigestHistory = await mailApi.aiDigestsList(50).catch(() => []);
+    const [aiDigestHistory, outboxItems] = await Promise.all([
+      mailApi.aiDigestsList(50).catch(() => []),
+      mailApi.outboxList(settings.demoMode).catch(() => []),
+    ]);
 
     set({
       initialized: true,
@@ -239,6 +248,7 @@ export const useMailStore = create<MailState>((set, get) => ({
       accounts,
       folders,
       aiDigestHistory,
+      outboxItems,
       selectedDigestId: aiDigestHistory[0]?.id ?? null,
       selectedAccountId: null,
       selectedMessageId: accounts.length === 0 ? null : get().selectedMessageId,
@@ -300,15 +310,16 @@ export const useMailStore = create<MailState>((set, get) => ({
         }));
       },
       onOutboxResult: (payload) => {
+        void get().loadOutbox();
         if (payload.status === 'sent') {
-          get().showToast('邮件已投递成功');
+          get().showToast('邮件已发送成功');
           void get().refreshData();
         } else if (payload.status === 'failed') {
           const errText = payload.error ?? '网络异常';
-          if (payload.retryCount >= 8 || errText.includes('参数无效')) {
-            get().showToast(`发信失败：${errText}`, 6500);
+          if (payload.retryCount >= 3 || errText.includes('参数无效')) {
+            get().showToast(`发信失败（可在左侧「发件箱」查看原因并重试）：${errText}`, 6500);
           } else {
-            get().showToast(`发信重试中 (${payload.retryCount})：${errText}`, 5000);
+            get().showToast(`发信重试中 (${payload.retryCount}/3)：${errText}`, 5000);
           }
         }
       },
@@ -335,7 +346,7 @@ export const useMailStore = create<MailState>((set, get) => ({
 
     set({ loadingList: true });
     try {
-      const [accounts, folders, page] = await Promise.all([
+      const [accounts, folders, page, outboxItems] = await Promise.all([
         mailApi.accountsList(settings.demoMode),
         mailApi.foldersList(settings.demoMode, null),
         mailApi.messagesList(
@@ -350,6 +361,7 @@ export const useMailStore = create<MailState>((set, get) => ({
           },
           settings.demoMode,
         ),
+        mailApi.outboxList(settings.demoMode).catch(() => get().outboxItems),
       ]);
 
       set({
@@ -359,6 +371,7 @@ export const useMailStore = create<MailState>((set, get) => ({
         totalMessages: page.total,
         categoryCounts: page.categoryCounts,
         hasMore: page.hasMore,
+        outboxItems,
         loadingList: false,
       });
     } catch (err) {
@@ -846,6 +859,37 @@ export const useMailStore = create<MailState>((set, get) => ({
 
   setActiveView: (view) => {
     set({ activeView: view });
+  },
+
+  loadOutbox: async () => {
+    try {
+      const items = await mailApi.outboxList(get().settings.demoMode);
+      set({ outboxItems: items });
+    } catch {
+      // ignore if unavailable
+    }
+  },
+
+  retryOutboxItem: async (id) => {
+    try {
+      await mailApi.outboxRetry(id, get().settings.demoMode);
+      await get().loadOutbox();
+      get().showToast('已重新加入发送队列，正在尝试投递');
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  deleteOutboxItem: async (id) => {
+    try {
+      await mailApi.outboxDelete(id, get().settings.demoMode);
+      set((state) => ({
+        outboxItems: state.outboxItems.filter((item) => item.id !== id),
+      }));
+      get().showToast('已移除发件箱记录');
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
   },
 
   loadAiDigests: async () => {

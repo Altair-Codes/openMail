@@ -331,6 +331,66 @@ pub fn diagnose_health_error(account: &AccountSummary, raw_error: &str) -> Strin
     format!("【{}】{}（详情：{}）", diag.category, diag.summary, raw_error)
 }
 
+pub fn diagnose_smtp_health_error(account: &AccountSummary, raw_error: &str) -> String {
+    let low = raw_error.to_ascii_lowercase();
+    let is_gmail_smtp = account.smtp_host.eq_ignore_ascii_case("smtp.gmail.com");
+
+    if contains_any(
+        &low,
+        &[
+            "535",
+            "auth_rejected",
+            "authenticationfailed",
+            "invalid credentials",
+            "username and password not accepted",
+            "application-specific password",
+            "smtp 授权码缺失",
+            "smtp 登录认证失败",
+            "smtp xoauth2 认证失败",
+        ],
+    ) {
+        return format!(
+            "【SMTP 认证失败】{}（详情：{}）",
+            provider_auth_hint(&account.provider),
+            raw_error
+        );
+    }
+
+    if is_gmail_smtp
+        && contains_any(
+            &low,
+            &[
+                "超时",
+                "timed out",
+                "eof",
+                "incomplete response",
+                "connection reset",
+                "broken pipe",
+                "代理节点",
+                "拦截",
+                "握手失败",
+            ],
+        )
+    {
+        return format!(
+            "【SMTP 发信端口被代理节点拦截】IMAP 收信正常，但通过代理连接 {}:{} (587/465) 被远端中断或超时（大多数代理/云服务器节点默认屏蔽出站 SMTP 端口防垃圾邮件）。解决方法：① 在代理软件切换允许 SMTP 的节点（或将 smtp.gmail.com 分流至支持 SMTP 的节点）；② 或改用 Gmail OAuth 2.0 授权（客户端将自动通过 HTTPS 443 Gmail API 发信，绕过 SMTP 端口限制）。（原始详情：{}）",
+            account.smtp_host, account.smtp_port, raw_error
+        );
+    }
+
+    if let Some(proxy) = account.proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        return format!(
+            "【SMTP 连接异常】通过代理 {proxy} 连接发件服务器 {}:{} 失败，请检查代理节点可用性及 SMTP 端口配置。（详情：{}）",
+            account.smtp_host, account.smtp_port, raw_error
+        );
+    }
+
+    format!(
+        "【SMTP 连接异常】连接发件服务器 {}:{} 失败，请核对 SMTP 服务器地址、端口与网络状态。（详情：{}）",
+        account.smtp_host, account.smtp_port, raw_error
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

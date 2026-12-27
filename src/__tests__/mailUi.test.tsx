@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import { ComposeWindow } from '../components/compose/ComposeWindow';
@@ -10,13 +10,33 @@ import { SettingsModal } from '../components/modals/SettingsModal';
 import { MessageReaderPane } from '../components/reader/MessageReaderPane';
 import { AccountSidebar } from '../components/sidebar/AccountSidebar';
 import { AiDigestWorkspace } from '../components/digest/AiDigestWorkspace';
+import { OutboxWorkspace } from '../components/outbox/OutboxWorkspace';
 import { mailApi } from '../services/mailApi';
 import { useMailStore } from '../stores/useMailStore';
+import * as accountDiagnostics from '../utils/accountDiagnostics';
 import {
   buildMailImgProxyUrl,
   prepareMailHtmlForIframe,
 } from '../utils/sanitizeMailHtml';
 import { transitionThemeWithErosion } from '../utils/themeTransition';
+
+const eventMockState = vi.hoisted(() => ({
+  listeners: new Map<string, Set<(ev: { payload: unknown }) => void>>(),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (eventName: string, handler: (ev: { payload: unknown }) => void) => {
+    let set = eventMockState.listeners.get(eventName);
+    if (!set) {
+      set = new Set();
+      eventMockState.listeners.set(eventName, set);
+    }
+    set.add(handler);
+    return () => {
+      set?.delete(handler);
+    };
+  }),
+}));
 
 describe('openMail Milestone 1 & Privacy Sanitizer', () => {
   beforeEach(() => {
@@ -1449,7 +1469,7 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
     }
   });
 
-  it('supports one-click AI translation with overlay, bilingual toggle, cache, and unconfigured guide', async () => {
+  it('supports one-click free direct translation by default and optional AI refinement toggle with guide', async () => {
     await useMailStore.getState().init();
     const msg = {
       id: 'msg-en-1',
@@ -1473,85 +1493,101 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       attachments: [],
     };
 
-    // 1. Unconfigured AI provider guides user to settings
     const onOpenAiSettings = vi.fn();
     useMailStore.setState((s) => ({
       selectedMessageDetail: msg,
       settings: { ...s.settings, activeAiProviderId: null, aiProviders: [] },
     }));
-    const { unmount } = render(<MessageReaderPane onOpenAiSettings={onOpenAiSettings} />);
-    fireEvent.click(screen.getByRole('button', { name: '一键翻译' }));
-    expect(screen.getByText(/尚未配置 AI 厂商 API Key/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '前往配置 AI 模型' }));
-    expect(onOpenAiSettings).toHaveBeenCalledTimes(1);
-    unmount();
 
-    // 2. Configured AI provider translates with overlay, switches modes, and hits cache
-    useMailStore.setState((s) => ({
-      selectedMessageDetail: msg,
-      settings: {
-        ...s.settings,
-        activeAiProviderId: 'minimax',
-        aiProviders: [
-          {
-            id: 'minimax',
-            name: 'MiniMax',
-            baseUrl: 'https://api.minimaxi.com/v1',
-            model: 'MiniMax-M3.1-Flash',
-            proxyUrl: 'direct',
-            apiKeyConfigured: true,
-            apiKeyPreview: 'sk-m••••8888',
-          },
-        ],
-      },
-    }));
-
-    let resolveTranslate!: () => void;
-    const translateSpy = vi.spyOn(mailApi, 'aiTranslateMessage').mockImplementation(async (input) => {
+    let resolveDirect!: () => void;
+    const directSpy = vi.spyOn(mailApi, 'directTranslateMessage').mockImplementation(async (input) => {
       await new Promise<void>((resolve) => {
-        resolveTranslate = resolve;
+        resolveDirect = resolve;
       });
       return {
         messageId: input.messageId,
         targetLang: input.targetLang,
         translatedSubject: '重置您的 RackNerd VPS 密码',
         translatedBody: '您好，\n\n我们收到了重置密码的请求。\nhttps://ctrl.racknerd.com/reset',
-        providerName: 'MiniMax',
-        model: 'MiniMax-M3.1-Flash',
+        providerName: '微软翻译',
+        model: '免费直译',
       };
     });
+    const aiSpy = vi.spyOn(mailApi, 'aiTranslateMessage').mockImplementation(async (input) => ({
+      messageId: input.messageId,
+      targetLang: input.targetLang,
+      translatedSubject: '【AI】重置您的 RackNerd VPS 密码',
+      translatedBody: '您好（精译），我们收到了重置密码的请求。',
+      providerName: 'MiniMax',
+      model: 'MiniMax-M3.1-Flash',
+    }));
 
     try {
+      // 1. Even with NO AI API key configured, one-click translate works directly via free engine
       render(<MessageReaderPane onOpenAiSettings={onOpenAiSettings} />);
       fireEvent.click(screen.getByRole('button', { name: '一键翻译' }));
 
       await waitFor(() => {
         expect(screen.getByTestId('reader-translate-overlay')).toBeInTheDocument();
       });
-      expect(screen.getByText('正在翻译邮件...')).toBeInTheDocument();
+      expect(screen.getByText(/微软 \/ Google 免费直译/)).toBeInTheDocument();
 
-      resolveTranslate();
+      resolveDirect();
 
       await waitFor(() => {
         expect(screen.queryByTestId('reader-translate-overlay')).not.toBeInTheDocument();
         expect(screen.getByText('重置您的 RackNerd VPS 密码')).toBeInTheDocument();
       });
       expect(screen.getByText('我们收到了重置密码的请求。')).toBeInTheDocument();
-      expect(translateSpy).toHaveBeenCalledTimes(1);
+      expect(directSpy).toHaveBeenCalledTimes(1);
+      expect(aiSpy).not.toHaveBeenCalled();
 
-      // Bilingual view shows both translated body and original iframe
+      // 2. Bilingual view shows both translated body and original iframe
       fireEvent.click(screen.getByRole('button', { name: '双语对照' }));
       expect(screen.getByText('我们收到了重置密码的请求。')).toBeInTheDocument();
       expect(screen.getByTitle('mail-body-msg-en-1')).toBeInTheDocument();
 
-      // Switch to original and back via top button -> hits memory cache (still 1 API call)
+      // 3. Switch to original and back via top button -> hits memory cache (still 1 direct call)
       fireEvent.click(screen.getAllByRole('button', { name: '查看原文' })[0]);
       expect(screen.queryByText('重置您的 RackNerd VPS 密码')).not.toBeInTheDocument();
       fireEvent.click(screen.getByRole('button', { name: '一键翻译' }));
       expect(screen.getByText('重置您的 RackNerd VPS 密码')).toBeInTheDocument();
-      expect(translateSpy).toHaveBeenCalledTimes(1);
+      expect(directSpy).toHaveBeenCalledTimes(1);
+
+      // 4. Switch engine to AI 精译 without AI key -> guides user to configure AI model
+      fireEvent.click(screen.getByRole('button', { name: 'AI 精译' }));
+      expect(screen.getByText(/尚未配置 AI 厂商 API Key/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '前往配置 AI 模型' }));
+      expect(onOpenAiSettings).toHaveBeenCalledTimes(1);
+
+      // 5. After configuring AI provider, clicking AI 精译 calls aiTranslateMessage
+      act(() => {
+        useMailStore.setState((s) => ({
+          settings: {
+            ...s.settings,
+            activeAiProviderId: 'minimax',
+            aiProviders: [
+              {
+                id: 'minimax',
+                name: 'MiniMax',
+                baseUrl: 'https://api.minimaxi.com/v1',
+                model: 'MiniMax-M3.1-Flash',
+                proxyUrl: 'direct',
+                apiKeyConfigured: true,
+                apiKeyPreview: 'sk-m••••8888',
+              },
+            ],
+          },
+        }));
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'AI 精译' }));
+      await waitFor(() => {
+        expect(aiSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByText('【AI】重置您的 RackNerd VPS 密码')).toBeInTheDocument();
+      });
     } finally {
-      translateSpy.mockRestore();
+      directSpy.mockRestore();
+      aiSpy.mockRestore();
     }
   });
 
@@ -2242,6 +2278,226 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       });
     } finally {
       exportSpy.mockRestore();
+    }
+  });
+
+  it('intercepts email iframe links (including nested spans & protocol-relative URLs) and opens them via default browser without enabling scripts', () => {
+    const openSpy = vi.spyOn(accountDiagnostics, 'openExternalUrl').mockResolvedValue();
+    const msg = {
+      id: 'msg-links-1',
+      accountId: 'acc-g1',
+      folderRole: 'inbox' as const,
+      uid: 2001,
+      messageId: '<links@google.test>',
+      threadId: null,
+      category: 'updates' as const,
+      senderName: 'Google AI Studio',
+      senderEmail: 'noreply@google.com',
+      recipients: [{ name: 'Me', email: 'me@example.com' }],
+      subject: 'Introducing Gemini 4',
+      snippet: 'Get Google AI Ultra',
+      receivedAt: 1700000000,
+      isUnread: false,
+      isFlagged: false,
+      hasAttachments: false,
+      bodyText: '',
+      bodyHtml:
+        '<div><a href="//aistudio.google.com/ultra"><span>Get Google AI Ultra</span></a><a href="https://example.com/demo">Try demo</a></div>',
+      attachments: [],
+    };
+    useMailStore.setState({ selectedMessageDetail: msg });
+
+    try {
+      render(<MessageReaderPane />);
+      const iframe = screen.getByTitle('mail-body-msg-links-1') as HTMLIFrameElement;
+      expect(iframe.getAttribute('sandbox')).toBe('allow-same-origin allow-popups');
+      expect(iframe.getAttribute('sandbox')).not.toContain('allow-scripts');
+
+      // Populate iframe document directly in jsdom to simulate loaded srcDoc
+      const doc = iframe.contentDocument!;
+      doc.open();
+      doc.write(iframe.getAttribute('srcdoc') || '');
+      doc.close();
+      fireEvent.load(iframe);
+
+      const nestedSpan = doc.querySelector('a span')!;
+      expect(nestedSpan).not.toBeNull();
+      fireEvent.click(nestedSpan, { bubbles: true, cancelable: true });
+      expect(openSpy).toHaveBeenCalledWith('https://aistudio.google.com/ultra');
+
+      const secondLink = doc.querySelectorAll('a')[1];
+      fireEvent.click(secondLink, { bubbles: true, cancelable: true });
+      expect(openSpy).toHaveBeenCalledWith('https://example.com/demo');
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('shows Outbox failure badge in AccountSidebar and supports retry and delete in OutboxWorkspace', async () => {
+    const failedItem = {
+      id: 'out-fail-1',
+      accountId: 'acc-g1',
+      to: ['target@example.com'],
+      subject: '测试发送',
+      status: 'failed' as const,
+      retryCount: 3,
+      lastError: 'SMTP 发信端口被代理节点拦截',
+      createdAt: 1750000000,
+    };
+    const retrySpy = vi.spyOn(mailApi, 'outboxRetry').mockResolvedValue();
+    const deleteSpy = vi.spyOn(mailApi, 'outboxDelete').mockResolvedValue();
+    const listSpy = vi.spyOn(mailApi, 'outboxList').mockResolvedValue([failedItem]);
+
+    useMailStore.setState((s) => ({
+      settings: { ...s.settings, demoMode: false },
+      accounts: [
+        {
+          id: 'acc-g1',
+          displayName: 'Gmail',
+          email: 'me@gmail.com',
+          provider: 'gmail',
+          authType: 'app_password',
+          imapHost: 'imap.gmail.com',
+          imapPort: 993,
+          smtpHost: 'smtp.gmail.com',
+          smtpPort: 587,
+          proxyUrl: 'http://127.0.0.1:7897',
+          autoAppendSent: false,
+          signature: '',
+          colorHex: '#e11d48',
+          syncStatus: 'online',
+          lastSyncAt: 1750000000,
+          unreadCount: 0,
+          statusDetail: null,
+        },
+      ],
+      outboxItems: [failedItem],
+      activeView: 'mail',
+    }));
+
+    try {
+      const { unmount } = render(
+        <AccountSidebar
+          width={240}
+          onOpenAddAccount={() => {}}
+          onSelectAccountSettings={() => {}}
+        />,
+      );
+      expect(screen.getByTestId('sidebar-outbox-badge')).toHaveTextContent('1');
+      fireEvent.click(screen.getByRole('button', { name: /发件箱/ }));
+      expect(useMailStore.getState().activeView).toBe('outbox');
+      unmount();
+
+      render(
+        <OutboxWorkspace
+          onOpenSentView={() => {}}
+          onOpenAccountSettings={() => {}}
+        />,
+      );
+      expect(screen.getByText('测试发送')).toBeInTheDocument();
+      expect(screen.getByText(/SMTP 发信端口被代理节点拦截/)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: '立即重试' }));
+      await waitFor(() => {
+        expect(retrySpy).toHaveBeenCalledWith('out-fail-1', false);
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '移除记录' }));
+      await waitFor(() => {
+        expect(deleteSpy).toHaveBeenCalledWith('out-fail-1', false);
+      });
+    } finally {
+      retrySpy.mockRestore();
+      deleteSpy.mockRestore();
+      listSpy.mockRestore();
+    }
+  });
+
+  it('keeps ComposeWindow open and displays real error banner when Tauri outbox delivery fails', async () => {
+    eventMockState.listeners.clear();
+    const prevTauri = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    const getSettingsSpy = vi.spyOn(mailApi, 'getSettings').mockResolvedValue({
+      ...useMailStore.getState().settings,
+      demoMode: false,
+    });
+    const listSpy = vi.spyOn(mailApi, 'accountsList').mockResolvedValue([
+      {
+        id: 'acc-g-fail',
+        displayName: 'Gmail',
+        email: 'song@gmail.com',
+        provider: 'gmail',
+        authType: 'app_password',
+        imapHost: 'imap.gmail.com',
+        imapPort: 993,
+        smtpHost: 'smtp.gmail.com',
+        smtpPort: 587,
+        proxyUrl: 'http://127.0.0.1:7897',
+        autoAppendSent: false,
+        signature: 'Sig',
+        colorHex: '#e11d48',
+        syncStatus: 'online',
+        lastSyncAt: 1700000000,
+        unreadCount: 0,
+        statusDetail: null,
+      },
+    ]);
+    const contactsSpy = vi.spyOn(mailApi, 'contactsList').mockResolvedValue([]);
+    const enqueueSpy = vi.spyOn(mailApi, 'outboxEnqueue').mockImplementation(async () => {
+      // Simulate immediate background failure event arriving right after enqueue returns
+      window.setTimeout(() => {
+        eventMockState.listeners.get('outbox:delivery_result')?.forEach((fn) => {
+          fn({
+            payload: {
+              outboxId: 'out-fail-real',
+              accountId: 'acc-g-fail',
+              status: 'failed',
+              retryCount: 1,
+              error: 'SMTP 发信端口被代理节点拦截',
+            },
+          });
+        });
+      }, 20);
+      return 'out-fail-real';
+    });
+    const closeSpy = vi.spyOn(window, 'close').mockImplementation(() => {});
+
+    try {
+      render(<ComposeWindow />);
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: '发件账号' })).toHaveAttribute(
+          'data-account-id',
+          'acc-g-fail',
+        );
+      });
+
+      const toInput = screen.getByLabelText('收件人邮箱');
+      fireEvent.change(toInput, { target: { value: 'dest@gmail.com' } });
+      fireEvent.keyDown(toInput, { key: 'Enter' });
+
+      fireEvent.click(screen.getByTestId('compose-send-btn'));
+      await screen.findByTestId('compose-send-confirm-modal');
+      fireEvent.click(screen.getByTestId('compose-confirm-send-btn'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('compose-status-banner')).toHaveTextContent(
+          /发送失败：SMTP 发信端口被代理节点拦截/,
+        );
+      });
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(screen.getByTestId('compose-send-btn')).not.toBeDisabled();
+    } finally {
+      if (prevTauri === undefined) {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      } else {
+        (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = prevTauri;
+      }
+      getSettingsSpy.mockRestore();
+      listSpy.mockRestore();
+      contactsSpy.mockRestore();
+      enqueueSpy.mockRestore();
+      closeSpy.mockRestore();
     }
   });
 });

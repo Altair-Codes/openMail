@@ -2340,7 +2340,7 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
       to: ['target@example.com'],
       subject: '测试发送',
       status: 'failed' as const,
-      retryCount: 3,
+      retryCount: 8,
       lastError: 'SMTP 发信端口被代理节点拦截',
       createdAt: 1750000000,
     };
@@ -2395,6 +2395,7 @@ describe('openMail Milestone 1 & Privacy Sanitizer', () => {
         />,
       );
       expect(screen.getByText('测试发送')).toBeInTheDocument();
+      expect(screen.getByText('发送失败 (已重试 8 次)')).toBeInTheDocument();
       expect(screen.getByText(/SMTP 发信端口被代理节点拦截/)).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole('button', { name: '立即重试' }));

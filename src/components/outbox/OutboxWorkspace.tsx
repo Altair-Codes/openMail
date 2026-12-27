@@ -44,7 +44,10 @@ function statusMeta(item: OutboxItem): {
   }
   if (item.status === 'failed') {
     return {
-      label: `发送失败 (${item.retryCount}/3)`,
+      label:
+        item.retryCount > 3
+          ? `发送失败 (已重试 ${item.retryCount} 次)`
+          : `发送失败 (${item.retryCount}/3)`,
       cls: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/25',
       icon: AlertTriangle,
     };
@@ -243,12 +246,16 @@ export function OutboxWorkspace({
                         <span className="truncate">
                           收件：{item.to.join('、') || '(无)'}
                         </span>
-                        <span className="tabular-nums">{formatOutboxTime(item.createdAt)}</span>
+                        <span className="tabular-nums">
+                          {item.status === 'sent'
+                            ? `发送于 ${formatOutboxTime(item.createdAt)}`
+                            : formatOutboxTime(item.createdAt)}
+                        </span>
                       </div>
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                      {item.status === 'failed' && (
+                      {item.status !== 'sent' && (
                         <button
                           type="button"
                           disabled={isBusy}
@@ -256,7 +263,7 @@ export function OutboxWorkspace({
                           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#007aff] hover:bg-[#0066d6] disabled:opacity-50 text-white font-medium cursor-pointer"
                         >
                           <RotateCw className="w-3.5 h-3.5" />
-                          <span>立即重试</span>
+                          <span>{item.status === 'failed' ? '立即重试' : '重新投递'}</span>
                         </button>
                       )}
                       {acc && item.status === 'failed' && (

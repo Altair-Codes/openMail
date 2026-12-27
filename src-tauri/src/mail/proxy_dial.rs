@@ -532,6 +532,25 @@ pub async fn connect_tls_with_proxy(
     Ok(MailStream::Tls(Box::new(tls)))
 }
 
+pub async fn connect_tcp_direct(target_host: &str, target_port: u16) -> AppResult<TcpStream> {
+    dial_direct(target_host, target_port, Duration::from_secs(10)).await
+}
+
+pub async fn connect_tls_direct(target_host: &str, target_port: u16) -> AppResult<MailStream> {
+    let tcp = dial_direct(target_host, target_port, Duration::from_secs(10)).await?;
+    let connector = TlsConnector::from(shared_tls_config());
+    let server_name = rustls_pki_types::ServerName::try_from(target_host.to_string())
+        .map_err(|e| AppError::InvalidInput(format!("TLS 主机名无效: {e}")))?;
+    let tls = tokio::time::timeout(
+        Duration::from_secs(10),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| AppError::Network(format!("直连 TLS 握手超时: {target_host}")))?
+    .map_err(|e| AppError::Network(format!("直连 TLS 握手失败 ({target_host}): {e}")))?;
+    Ok(MailStream::Tls(Box::new(tls)))
+}
+
 pub fn normalize_proxy_url_for_reqwest(raw_proxy: &str) -> String {
     let trimmed = raw_proxy.trim();
     let normalized = parse_proxy_spec_to_url(trimmed).unwrap_or_else(|| trimmed.to_string());

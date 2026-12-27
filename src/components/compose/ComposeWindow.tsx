@@ -483,7 +483,7 @@ export function ComposeWindow() {
         }
       };
       deliveryHolder.resolve = done;
-      window.setTimeout(() => done(null), 3500);
+      window.setTimeout(() => done(null), 9500);
     });
 
     try {

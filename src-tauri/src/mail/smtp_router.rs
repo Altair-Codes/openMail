@@ -17,7 +17,8 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::mail::imap_client::open_imap_session;
 use crate::mail::proxy_dial::{
-    build_reqwest_client, connect_tcp_with_proxy, connect_tls_with_proxy, normalize_app_password,
+    build_reqwest_client, connect_tcp_direct, connect_tcp_with_proxy, connect_tls_direct,
+    connect_tls_with_proxy, detect_system_proxy, is_loopback_host, normalize_app_password,
     shared_tls_config,
 };
 use crate::models::{
@@ -66,6 +67,7 @@ impl OutboxRouter {
 
         let worker = router.clone();
         let fut = async move {
+            let _ = worker.db.reset_interrupted_sending_outbox();
             loop {
                 worker.process_pending_once().await;
                 tokio::select! {
@@ -353,15 +355,63 @@ pub fn build_mime_message(
     Ok((message, formatted, Some(msg_id)))
 }
 
-const SMTP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+const SMTP_PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+const SMTP_DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn format_gmail_smtp_blocked_error(account: &AccountSummary, detail: &str) -> AppError {
     if account.smtp_host.eq_ignore_ascii_case("smtp.gmail.com") {
         AppError::Network(format!(
-            "Gmail SMTP 发信连接失败（587 STARTTLS 与 465 SSL 均超时或被中断）。当前代理节点大概率拦截了出站 SMTP 端口（很多代理服务默认禁发信端口防垃圾邮件，而 IMAP 993 正常因此可收信但无法发信）。建议在代理客户端切换允许 SMTP 的节点后重试。（原始详情：{detail}）"
+            "Gmail SMTP 发信连接失败（代理与直连 587/465 均超时或被中断）。当前代理节点大概率拦截了出站 SMTP 端口，且直连路由也未能到达 Gmail SMTP。建议在代理客户端切换允许 SMTP 的节点（或开启系统 TUN/全局直连路由分流 smtp.gmail.com）后重试。（原始详情：{detail}）"
         ))
     } else {
         AppError::Network(detail.to_string())
+    }
+}
+
+async fn connect_smtp_channel(
+    host: &str,
+    port: u16,
+    proxy_url: Option<&str>,
+    force_direct: bool,
+    timeout: Duration,
+    hello: &ClientId,
+) -> AppResult<AsyncSmtpConnection> {
+    if port == 465 {
+        let tls_stream = if force_direct {
+            connect_tls_direct(host, port).await?
+        } else {
+            connect_tls_with_proxy(host, port, proxy_url).await?
+        };
+        tokio::time::timeout(
+            timeout,
+            AsyncSmtpConnection::connect_with_transport(Box::new(tls_stream), hello),
+        )
+        .await
+        .map_err(|_| AppError::Network("SMTP SSL (465) 握手读取超时".to_string()))?
+        .map_err(|e| AppError::MailProtocol(format!("SMTP SSL (465) 握手失败: {e}")))
+    } else {
+        let tcp = if force_direct {
+            connect_tcp_direct(host, port).await?
+        } else {
+            connect_tcp_with_proxy(host, port, proxy_url).await?
+        };
+        let mut c = tokio::time::timeout(
+            timeout,
+            AsyncSmtpConnection::connect_with_transport(
+                Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)),
+                hello,
+            ),
+        )
+        .await
+        .map_err(|_| AppError::Network("SMTP EHLO 握手读取超时".to_string()))?
+        .map_err(|e| AppError::MailProtocol(format!("SMTP EHLO 失败: {e}")))?;
+        let tls_params = TlsParameters::new_rustls(host.to_string())
+            .map_err(|e| AppError::Network(format!("构建 STARTTLS 参数失败: {e}")))?;
+        tokio::time::timeout(timeout, c.starttls(tls_params, hello))
+            .await
+            .map_err(|_| AppError::Network("SMTP STARTTLS 升级超时".to_string()))?
+            .map_err(|e| AppError::MailProtocol(format!("SMTP STARTTLS 升级失败: {e}")))?;
+        Ok(c)
     }
 }
 
@@ -373,7 +423,7 @@ async fn connect_and_auth_smtp(
     let _ = shared_tls_config();
 
     let hello = ClientId::Domain("openmail.local".to_string());
-    let is_loopback_plain = (account.smtp_host == "127.0.0.1" || account.smtp_host == "localhost")
+    let is_loopback_plain = is_loopback_host(&account.smtp_host)
         && account.smtp_port != 465
         && account.smtp_port != 587;
 
@@ -385,7 +435,7 @@ async fn connect_and_auth_smtp(
         )
         .await?;
         tokio::time::timeout(
-            SMTP_HANDSHAKE_TIMEOUT,
+            SMTP_DIRECT_HANDSHAKE_TIMEOUT,
             AsyncSmtpConnection::connect_with_transport(
                 Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)),
                 &hello,
@@ -394,86 +444,122 @@ async fn connect_and_auth_smtp(
         .await
         .map_err(|_| AppError::Network("连接本地测试 SMTP 超时".to_string()))?
         .map_err(|e| AppError::MailProtocol(format!("连接本地测试 SMTP 失败: {e}")))?
-    } else if account.smtp_port == 465 {
-        let ssl_attempt: AppResult<AsyncSmtpConnection> = async {
-            let tls_stream = connect_tls_with_proxy(
-                &account.smtp_host,
-                account.smtp_port,
-                account.proxy_url.as_deref(),
-            )
-            .await?;
-            tokio::time::timeout(
-                SMTP_HANDSHAKE_TIMEOUT,
-                AsyncSmtpConnection::connect_with_transport(Box::new(tls_stream), &hello),
-            )
-            .await
-            .map_err(|_| AppError::Network("SMTP SSL (465) 握手读取超时".to_string()))?
-            .map_err(|e| AppError::MailProtocol(format!("SMTP SSL 握手失败: {e}")))
-        }
-        .await;
-        match ssl_attempt {
-            Ok(c) => c,
-            Err(err) => {
-                return Err(format_gmail_smtp_blocked_error(account, &err.to_string()));
-            }
-        }
     } else {
-        let starttls_attempt: AppResult<AsyncSmtpConnection> = async {
-            let tcp = connect_tcp_with_proxy(
-                &account.smtp_host,
-                account.smtp_port,
-                account.proxy_url.as_deref(),
-            )
-            .await?;
-            let mut c = tokio::time::timeout(
-                SMTP_HANDSHAKE_TIMEOUT,
-                AsyncSmtpConnection::connect_with_transport(
-                    Box::new(crate::mail::proxy_dial::MailStream::Plain(tcp)),
-                    &hello,
-                ),
-            )
-            .await
-            .map_err(|_| AppError::Network("SMTP EHLO 握手读取超时".to_string()))?
-            .map_err(|e| AppError::MailProtocol(format!("SMTP EHLO 失败: {e}")))?;
-            let tls_params = TlsParameters::new_rustls(account.smtp_host.clone())
-                .map_err(|e| AppError::Network(format!("构建 STARTTLS 参数失败: {e}")))?;
-            tokio::time::timeout(SMTP_HANDSHAKE_TIMEOUT, c.starttls(tls_params, &hello))
-                .await
-                .map_err(|_| AppError::Network("SMTP STARTTLS 升级超时".to_string()))?
-                .map_err(|e| AppError::MailProtocol(format!("SMTP STARTTLS 升级失败: {e}")))?;
-            Ok(c)
-        }
-        .await;
+        let host = account.smtp_host.as_str();
+        let port = account.smtp_port;
+        let is_gmail = host.eq_ignore_ascii_case("smtp.gmail.com");
+        let has_explicit_proxy = account
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        let has_any_proxy = has_explicit_proxy || detect_system_proxy().is_some();
+        let primary_timeout = if has_any_proxy {
+            SMTP_PROXY_HANDSHAKE_TIMEOUT
+        } else {
+            SMTP_DIRECT_HANDSHAKE_TIMEOUT
+        };
 
-        match starttls_attempt {
+        match connect_smtp_channel(
+            host,
+            port,
+            account.proxy_url.as_deref(),
+            false,
+            primary_timeout,
+            &hello,
+        )
+        .await
+        {
             Ok(c) => c,
-            Err(first_err) if account.smtp_host.eq_ignore_ascii_case("smtp.gmail.com") => {
-                // Fallback to Gmail implicit SSL/TLS port 465 if STARTTLS on 587 fails over a proxy
-                let fallback_465: AppResult<AsyncSmtpConnection> = async {
-                    let tls_stream = connect_tls_with_proxy(
-                        &account.smtp_host,
+            Err(first_err) if is_gmail => {
+                let mut trace = vec![format!("首选{port}: {first_err}")];
+                let mut recovered: Option<AsyncSmtpConnection> = None;
+
+                // Many proxy nodes block outbound SMTP 587/465 while direct/TUN routing reaches smtp.gmail.com cleanly
+                if has_any_proxy {
+                    match connect_smtp_channel(
+                        host,
                         465,
-                        account.proxy_url.as_deref(),
-                    )
-                    .await?;
-                    tokio::time::timeout(
-                        SMTP_HANDSHAKE_TIMEOUT,
-                        AsyncSmtpConnection::connect_with_transport(Box::new(tls_stream), &hello),
+                        None,
+                        true,
+                        SMTP_DIRECT_HANDSHAKE_TIMEOUT,
+                        &hello,
                     )
                     .await
-                    .map_err(|_| AppError::Network("SMTP SSL (465) 握手读取超时".to_string()))?
-                    .map_err(|e| AppError::MailProtocol(format!("SMTP SSL (465) 握手失败: {e}")))
+                    {
+                        Ok(c) => {
+                            info!("Gmail SMTP recovered via direct SSL 465 for {}", account.email);
+                            recovered = Some(c);
+                        }
+                        Err(e) => trace.push(format!("直连465: {e}")),
+                    }
                 }
-                .await;
 
-                match fallback_465 {
-                    Ok(c) => c,
-                    Err(second_err) => {
+                if recovered.is_none() && port != 465 {
+                    match connect_smtp_channel(
+                        host,
+                        465,
+                        account.proxy_url.as_deref(),
+                        !has_any_proxy,
+                        primary_timeout,
+                        &hello,
+                    )
+                    .await
+                    {
+                        Ok(c) => {
+                            info!("Gmail SMTP recovered via fallback 465 for {}", account.email);
+                            recovered = Some(c);
+                        }
+                        Err(e) => trace.push(format!("回退465: {e}")),
+                    }
+                }
+
+                if recovered.is_none() && has_any_proxy {
+                    match connect_smtp_channel(
+                        host,
+                        587,
+                        None,
+                        true,
+                        SMTP_DIRECT_HANDSHAKE_TIMEOUT,
+                        &hello,
+                    )
+                    .await
+                    {
+                        Ok(c) => {
+                            info!("Gmail SMTP recovered via direct STARTTLS 587 for {}", account.email);
+                            recovered = Some(c);
+                        }
+                        Err(e) => trace.push(format!("直连587: {e}")),
+                    }
+                }
+
+                match recovered {
+                    Some(c) => c,
+                    None => {
                         return Err(format_gmail_smtp_blocked_error(
                             account,
-                            &format!("587: {first_err}; 465: {second_err}"),
+                            &trace.join(" | "),
                         ));
                     }
+                }
+            }
+            Err(first_err) if has_explicit_proxy => {
+                match connect_smtp_channel(
+                    host,
+                    port,
+                    None,
+                    true,
+                    SMTP_DIRECT_HANDSHAKE_TIMEOUT,
+                    &hello,
+                )
+                .await
+                {
+                    Ok(c) => {
+                        info!("SMTP recovered via direct fallback for {} ({host}:{port})", account.email);
+                        c
+                    }
+                    Err(_) => return Err(first_err),
                 }
             }
             Err(err) => return Err(err),

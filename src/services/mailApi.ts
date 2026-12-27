@@ -1063,6 +1063,7 @@ export const mailApi = {
         target.status = 'sent';
         target.retryCount = 0;
         target.lastError = null;
+        target.createdAt = Math.floor(Date.now() / 1000);
       }
       return;
     }

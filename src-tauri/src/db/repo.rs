@@ -1522,20 +1522,38 @@ impl Database {
         last_error: Option<&str>,
     ) -> AppResult<()> {
         let conn = self.lock()?;
-        conn.execute(
-            "UPDATE outbox_queue SET status = ?1, retry_count = ?2, last_error = ?3 WHERE id = ?4",
-            params![status, retry_count, last_error, id],
-        )?;
+        if status == "sent" {
+            let now = chrono::Utc::now().timestamp();
+            conn.execute(
+                "UPDATE outbox_queue SET status = ?1, retry_count = ?2, last_error = ?3, created_at = ?4 WHERE id = ?5",
+                params![status, retry_count, last_error, now, id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE outbox_queue SET status = ?1, retry_count = ?2, last_error = ?3 WHERE id = ?4",
+                params![status, retry_count, last_error, id],
+            )?;
+        }
         Ok(())
     }
 
     pub fn retry_outbox_item(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
+        let now = chrono::Utc::now().timestamp();
         conn.execute(
-            "UPDATE outbox_queue SET status = 'pending', retry_count = 0, last_error = NULL WHERE id = ?1",
-            params![id],
+            "UPDATE outbox_queue SET status = 'pending', retry_count = 0, last_error = NULL, created_at = ?2 WHERE id = ?1",
+            params![id, now],
         )?;
         Ok(())
+    }
+
+    pub fn reset_interrupted_sending_outbox(&self) -> AppResult<usize> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE outbox_queue SET status = 'pending' WHERE status = 'sending'",
+            [],
+        )?;
+        Ok(affected)
     }
 
     pub fn delete_outbox_item(&self, id: &str) -> AppResult<()> {

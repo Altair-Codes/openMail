@@ -7,12 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag name (e.g. v0.1.13)'
+        description: 'Release tag name (e.g. v0.1.18)'
         required: false
-        default: 'v0.1.13'
+        default: 'v0.1.18'
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   build-tauri:
@@ -78,3 +79,29 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
         run: gh release edit "$TAG" --draft=false
+
+      - name: Clean up older releases (keep only latest, preserve git tags)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          OLD_IDS=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --jq ".[] | select(.tag_name != \"$TAG\") | .id")
+          for rid in $OLD_IDS; do
+            echo "Deleting old release ID: $rid"
+            gh api -X DELETE "repos/$GH_REPO/releases/$rid" || echo "Skip release $rid"
+          done
+
+      - name: Clean up older completed workflow runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          OLD_RUNS=$(gh api "repos/$GH_REPO/actions/runs?per_page=100" --paginate --jq ".workflow_runs[] | select(.id != $CURRENT_RUN_ID and .status == \"completed\") | .id")
+          for run_id in $OLD_RUNS; do
+            echo "Deleting old workflow run ID: $run_id"
+            gh api -X DELETE "repos/$GH_REPO/actions/runs/$run_id" || echo "Skip run $run_id"
+          done
